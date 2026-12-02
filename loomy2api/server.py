@@ -485,10 +485,12 @@ class Gateway:
         ``requested`` is the client's raw model string ("" = default);
         ``served`` is the id upstream actually put in its response.
         - served == resolve(requested) → the client got what it asked for:
-          report the OUTWARD id (the official id, e.g.
-          ``deepseek-v4.1-flash-1017``), not the upstream wire id
-          (``deepseek-v4-flash-1017``). Without this, downstream consistency
-          checks (newapi model test) see a mismatch and fail the model.
+          report the OUTWARD id (the id the client asked for, e.g.
+          ``deepseek-v4.1-flash-1017``), not the upstream wire id.
+          Without this, downstream consistency checks (newapi model test)
+          see a mismatch and fail the model. (2026-12-03: the 1017 wire id
+          is the official id now; the old abbreviated wire id
+          ``deepseek-v4-flash-1017`` is dead upstream.)
         - otherwise upstream silently fell back to another model: report
           ``served`` as-is, so the fallback stays detectable instead of
           being papered over with the requested name.
@@ -512,13 +514,14 @@ class Gateway:
         Aliases (downstream official id → upstream API id):
         - ``deepseek-v4.1-flash`` → ``DeepSeek-V4.1-Flash`` (outward catalogue
           shows the lowercase id; sending it upstream would silently fall back).
-        - ``deepseek-v4.1-flash-1017`` → ``deepseek-v4-flash-1017``: the official
-          DeepSeek id for the 2026-10-17 V4.1 Flash snapshot. Loomy's upstream
-          API abbreviates it to ``deepseek-v4-flash-1017`` (its display name still
-          says V4.1), so the official id must be translated on the way in —
-          without this, asking for ``deepseek-v4.1-flash-1017`` silently serves
-          ``spark-x2.6`` (measured 2026-11-14). The abbreviated id still passes
-          through unchanged for clients that already use it.
+        - ``deepseek-v4-flash-1017`` → ``deepseek-v4.1-flash-1017`` (reverse
+          alias, 2026-12-03): the upstream API renamed the wire id — the
+          abbreviated ``deepseek-v4-flash-1017`` is dead upstream (measured
+          2026-12-03: it silently serves ``spark-x2.6``) and the official
+          DeepSeek id ``deepseek-v4.1-flash-1017`` is now the upstream id
+          verbatim, so the official id passes through unchanged. Old clients
+          still sending the abbreviated id are translated up to the official
+          id instead of falling back.
 
         The response side is display_model's job: it reports the outward id
         when upstream served the resolved id, and the served id when upstream
@@ -531,8 +534,13 @@ class Gateway:
         name = self.outward_model_id(requested)
         if name == "deepseek-v4.1-flash":
             name = "DeepSeek-V4.1-Flash"
-        if name == "deepseek-v4.1-flash-1017":
-            name = "deepseek-v4-flash-1017"
+        # 2026-12-03: upstream renamed the 1017 wire id. The abbreviated
+        # deepseek-v4-flash-1017 is dead (falls back to spark-x2.6); the
+        # official id deepseek-v4.1-flash-1017 is now the upstream id, so
+        # it passes through unchanged. Old clients still sending the
+        # abbreviated id are translated up to the official id.
+        if name == "deepseek-v4-flash-1017":
+            name = "deepseek-v4.1-flash-1017"
         return name
 
     # -- background ------------------------------------------------------

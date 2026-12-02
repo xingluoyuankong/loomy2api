@@ -166,20 +166,24 @@ class GatewayTestCase(_Harness, unittest.TestCase):
 
     def test_response_model_is_outward_id_for_1017(self):
         # 2026-11-14 newapi model test: requesting the official id must get
-        # the official id back, even though the wire id is abbreviated.
+        # the official id back. 2026-12-03: upstream renamed the wire id —
+        # the official id is now the upstream id verbatim (no translation).
         _s, body, _ = self.post("/v1/chat/completions", {
             "model": "deepseek-v4.1-flash-1017",
             "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1017")
-        # ...while upstream really received the abbreviated wire id.
+        # ...and upstream really received the official id.
         last_call = self.upstream.calls[-1]
-        self.assertEqual(last_call["body"]["model"], "deepseek-v4-flash-1017")
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1017")
 
     def test_response_model_keeps_abbreviated_id_when_asked(self):
         _s, body, _ = self.post("/v1/chat/completions", {
             "model": "deepseek-v4-flash-1017",
             "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(json.loads(body)["model"], "deepseek-v4-flash-1017")
+        # ...while upstream received the translated official id.
+        last_call = self.upstream.calls[-1]
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1017")
 
     def test_response_model_reports_real_fallback(self):
         # Upstream silently serving another model must stay visible —
