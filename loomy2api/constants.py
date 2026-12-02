@@ -94,45 +94,54 @@ REQUEST_PURPOSES = (
 
 #: Fallback catalogue, used when the upstream /models call fails.
 #: ``multiplier`` is the points-per-request cost factor reported by the client.
-#: 2026-11-14 上游实测快照（10 个）：0731 / MiniMax-M3 / Kimi-k2.6 / qwen-3.8-max /
-#: spark-x 均已下线；新增 DeepSeek-V4.1-Flash、1017、spark-x2.6、auto。
-#: 注意 1017 的 id：上游 API 返回的是省略了 ".1" 的 ``deepseek-v4-flash-1017``，
-#: 但 DeepSeek 官方发布的模型就是 DeepSeek-V4.1-Flash-1017（2026-10-17 快照，
-#: V4.1 Flash 的小更新，552B，1M 上下文；V4 那条线的快照是 0731，284B）。
-#: 上游自己的名字 "DeepSeek V4.1 Flash 1017" 是对的。网关对外用官方 id
-#: ``deepseek-v4.1-flash-1017``（见 catalogue() 的翻译），请求时再翻回上游 id。
+#: 2026-12-03 上游实测快照（13 个，见 snapshots/models-20261203.json）：
+#: 10-14 的 10 个里下线 qwen-image-3.0-pro、mimo-v2.5，新增 Hy4-Flash、
+#: doubao-seedream-5.5、seedance-2-0-fast、seedance-2-0、seedance-2-5。
+#: 注意 1017 的 id：2026-12-03 起上游 API 返回的就是官方 id
+#: ``deepseek-v4.1-flash-1017``（简写 ``deepseek-v4-flash-1017`` 已死，
+#: 调它静默回落 spark-x2.6；resolve 把简写翻回官方 id，见 server.py）。
+#: 倍率注意：live /models 的 name 字段**没有** "(xN.N)" 后缀（2026-12-03
+#: 实测），倍率不在 API 里；下面老模型的倍率是 11-14 客户端列表显示值，
+#: 5 个新模型倍率未知（None），须按 points_consumed 实测补。
 FALLBACK_MODELS = (
-    {"id": "spark-x2.6", "name": "Spark-X2.6 正式版(限时免费)(x0.0)", "multiplier": 0.0,
+    {"id": "spark-x2.6", "name": "Spark X2.6", "multiplier": 0.0,
      "context_length": 1048576, "modalities": ["text"]},
-    {"id": "DeepSeek-V4.1-Flash", "name": "DeepSeek V4.1 Flash(x2.0)", "multiplier": 2.0,
+    {"id": "DeepSeek-V4.1-Flash", "name": "DeepSeek V4.1 Flash", "multiplier": 2.0,
      "context_length": 1048576, "modalities": ["text", "image"]},
-    {"id": "deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash 1017(x2.0)",
+    {"id": "deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash 1017",
      "multiplier": 2.0, "context_length": 1048576, "modalities": ["text", "image"]},
-    {"id": "GLM-5.3-Flash", "name": "GLM 5.3 Flash(x0.8)", "multiplier": 0.8,
+    {"id": "Hy4-Flash", "name": "Hy4 Flash", "multiplier": None,
+     "context_length": 1000000, "modalities": ["text", "image"]},
+    {"id": "GLM-5.3-Flash", "name": "GLM 5.3 Flash", "multiplier": 0.8,
      "context_length": 1048576, "modalities": ["text", "image", "video"]},
-    {"id": "qwen3.8-flash", "name": "qwen 3.8 flash（x0.8）", "multiplier": 0.8,
+    {"id": "qwen3.8-flash", "name": "Qwen 3.8 Flash", "multiplier": 0.8,
      "context_length": 1000000, "modalities": ["text", "image", "video"]},
+    {"id": "doubao-seedream-5.5", "name": "doubao-seedream-5.5", "multiplier": None,
+     "context_length": 0, "modalities": ["text", "image"]},
     {"id": "Hy-Image-3.5-preview", "name": "Hy image 3.5 preview",
      "multiplier": 0.0, "context_length": 100000, "modalities": ["text", "image"]},
     {"id": "doubao-seedream-5-lite", "name": "Doubao seedream 5 lite",
      "multiplier": 0.0, "context_length": 128000, "modalities": ["text", "image"]},
-    {"id": "qwen-image-3.0-pro", "name": "qwen image 3.0 pro",
-     "multiplier": 0.0, "context_length": 0, "modalities": ["text", "image"]},
-    {"id": "mimo-v2.5", "name": "MiMo V2.5（x3.3）", "multiplier": 3.3,
-     "context_length": 1024000, "modalities": ["text", "image", "audio", "video"]},
-    {"id": "auto", "name": "自动 · 均衡", "multiplier": None,
-     "context_length": 0, "modalities": ["text"]},
+    {"id": "seedance-2-0-fast", "name": "Seedance 2.0 Fast", "multiplier": None,
+     "context_length": 0, "modalities": ["text", "image", "video", "audio"]},
+    {"id": "seedance-2-0", "name": "Seedance 2.0", "multiplier": None,
+     "context_length": 0, "modalities": ["text", "image", "video", "audio"]},
+    {"id": "seedance-2-5", "name": "Seedance 2.5", "multiplier": None,
+     "context_length": 0, "modalities": ["text", "image", "video", "audio"]},
+    {"id": "auto", "name": "自动", "multiplier": None,
+     "context_length": 1048576, "modalities": ["text", "image"]},
 )
 
 #: Display corrections applied to the live upstream catalogue in
 #: :meth:`Gateway.catalogue` (the single outward path for /v1/models and the
 #: panel). Only fields the upstream itself gets wrong:
 #:
-#: - ``spark-x2.6``: upstream name ends "(x0.0)" (free for now) but starts with
-#:   "Spark-X2.6", so a first-match multiplier parse reads 2.6. The multiplier
-#:   is pinned to 0.0 here as well as fixed at parse time in refresh_models.
-#: （1017 不在这里：它的名字上游写对了，错的是 id 省略了 ".1"——那个翻译在
-#: catalogue() 里做，和 DeepSeek-V4.1-Flash 的小写翻译同一处。）
+#: - ``spark-x2.6``: 2026-11-14 时上游名字以 "(x0.0)" 结尾、开头又是
+#:   "Spark-X2.6"，首匹配倍率解析会读成 2.6；2026-12-03 起上游名字已是
+#:   干净的 "Spark X2.6"（无倍率后缀），解析不到倍率，仍在这里把倍率
+#:   钉死 0.0（限时免费），双保险。
+#: （1017 不在这里：上游的 id 与名字都已改对，简写翻译在 catalogue() 里
+#: 做兜底，和 DeepSeek-V4.1-Flash 的小写翻译同一处。）
 MODEL_FIELD_OVERRIDES = {
     "spark-x2.6": {"multiplier": 0.0},
 }

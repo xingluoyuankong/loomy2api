@@ -1,0 +1,379 @@
+{
+  "reasoning_enabled": true,
+  "reasoning_catalog_version": "sha256:c637db24cd0d79f3ec1fe937c7cac52f4b379ea88b8fc74d228c23062c73e018",
+  "object": "list",
+  "data": [
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "spark-x2.6",
+      "name": "Spark X2.6",
+      "object": "model",
+      "created": 1792460565,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "reasoning": true,
+        "vision": false,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "is_default_model": true,
+      "is_default_small_model": true
+    },
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "DeepSeek-V4.1-Flash",
+      "name": "DeepSeek V4.1 Flash",
+      "object": "model",
+      "created": 1789379345,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1048576,
+      "max_output_tokens": 384000,
+      "capabilities": {
+        "reasoning": true,
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "object": "model",
+      "created": 1792487959,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1048576,
+      "max_output_tokens": 384000,
+      "capabilities": {
+        "reasoning": true,
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "Hy4-Flash",
+      "name": "Hy4 Flash",
+      "object": "model",
+      "created": 1795679445,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "capabilities": {
+        "reasoning": true,
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "GLM-5.3-Flash",
+      "name": "GLM 5.3 Flash",
+      "object": "model",
+      "created": 1787908785,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "reasoning": true,
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_reasoning_effort": "low",
+      "id": "qwen3.8-flash",
+      "name": "Qwen 3.8 Flash",
+      "object": "model",
+      "created": 1787940747,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "reasoning": true,
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "id": "doubao-seedream-5.5",
+      "name": "doubao-seedream-5.5",
+      "object": "model",
+      "created": 1794793134,
+      "owned_by": "loomy",
+      "type": "image",
+      "protocol": "openai_chat",
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": false,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "image"
+        ]
+      }
+    },
+    {
+      "id": "Hy-Image-3.5-preview",
+      "name": "Hy image 3.5 preview",
+      "object": "model",
+      "created": 1790065212,
+      "owned_by": "loomy",
+      "type": "image",
+      "protocol": "openai_chat",
+      "context_length": 100000,
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": false,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "image"
+        ]
+      }
+    },
+    {
+      "id": "doubao-seedream-5-lite",
+      "name": "Doubao seedream 5 lite",
+      "object": "model",
+      "created": 1777024704,
+      "owned_by": "loomy",
+      "type": "image",
+      "protocol": "openai_chat",
+      "context_length": 128000,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "image"
+        ]
+      }
+    },
+    {
+      "id": "seedance-2-0-fast",
+      "name": "Seedance 2.0 Fast",
+      "object": "model",
+      "created": 1786090074,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": false,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image",
+          "video",
+          "audio"
+        ],
+        "output_modalities": [
+          "video"
+        ]
+      }
+    },
+    {
+      "id": "seedance-2-0",
+      "name": "Seedance 2.0",
+      "object": "model",
+      "created": 1786090036,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": false,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image",
+          "video",
+          "audio"
+        ],
+        "output_modalities": [
+          "video"
+        ]
+      }
+    },
+    {
+      "id": "seedance-2-5",
+      "name": "Seedance 2.5",
+      "object": "model",
+      "created": 1791534801,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "capabilities": {
+        "reasoning": false,
+        "vision": true,
+        "function_calling": false,
+        "streaming": false,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image",
+          "video",
+          "audio"
+        ],
+        "output_modalities": [
+          "video"
+        ]
+      }
+    },
+    {
+      "id": "auto",
+      "name": "自动",
+      "object": "model",
+      "created": 0,
+      "owned_by": "loomy",
+      "type": "chat",
+      "protocol": "openai_chat",
+      "context_length": 1048576,
+      "max_output_tokens": 384000,
+      "capabilities": {
+        "vision": true,
+        "function_calling": true,
+        "streaming": true,
+        "system_message": true,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      }
+    }
+  ]
+}

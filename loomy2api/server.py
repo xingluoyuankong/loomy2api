@@ -322,6 +322,12 @@ class Gateway:
                                      str(m.get("name") or ""), re.I)
                     if mms:
                         m["multiplier"] = float(mms[-1])
+                # 字段级修正与 catalogue() 共用同一张表：2026-12-03 起上游
+                # 名字是干净的 "Spark X2.6"，正则会读出 2.6，这里直接钉死 0.0
+                #（限时免费），避免 self.models 与对外目录口径不一致。
+                for _k, _v in C.MODEL_FIELD_OVERRIDES.get(
+                        m.get("id") or "", {}).items():
+                    m[_k] = _v
             with self._models_lock:
                 self.models = data
             self.log(f"上游模型列表已刷新：{len(data)} 个")
@@ -453,10 +459,10 @@ class Gateway:
             "deepseek-v4-flash-1017": 384000,
             "DeepSeek-V4.1-Flash": 384000,
             "deepseek-v4.1-flash": 384000,
+            "Hy4-Flash": 64000,
             "spark-x2.6": 131072,
             "GLM-5.3-Flash": 131072,
             "qwen3.8-flash": 131072,
-            "mimo-v2.5": 128000,
         }
         return known.get(model, 131072)
 
@@ -466,7 +472,7 @@ class Gateway:
                 v = entry.get('context_length')
                 if isinstance(v, int) and v > 0:
                     return v
-        known = {'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000, 'mimo-v2.5': 1024000}
+        known = {'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'Hy4-Flash': 1000000, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000}
         return known.get(model, 1048576)
 
     def outward_model_id(self, requested: str) -> str:
