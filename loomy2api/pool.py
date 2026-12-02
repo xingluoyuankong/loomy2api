@@ -726,6 +726,8 @@ class AccountPool:
         | 401/403 | 登录态失效 → 清 session，等下次重登 |
         | 402 | 额度耗尽 → 硬冷却到次日 04:00 |
         | 429 | 限流 → 软冷却（有重置墙钟则对齐，否则有界指数退避） |
+        | 404 | 模型不存在/端点不支持 → 模型级冷却 600s，不冷却账号 |
+        | 406 | 账号暂不支持该能力（如无图片生成权限）→ 模型级冷却 600s，不冷却账号 |
         | 5xx  | 上游自己的问题 → **不罚账号**，只记错误 |
         | 其它 | 固定短冷却 |
         """
@@ -775,6 +777,23 @@ class AccountPool:
                 acc.cool(float(self.cfg.get("not_found_cooldown_seconds") or 60),
                          "soft", acc.last_error)
                 self.log(f"账号 {acc.name} HTTP 404 → 短冷却 60s")
+        elif status == 406:
+            # 406 暂不支持（如账号无图片生成权限）：这是账号能力的永久事实，
+            # 不是瞬时故障；按 404 的先例只做模型级冷却，不冷却账号——
+            # 否则一次生图探测就会把账号打出聊天池 300s（2026-12-03 实测：
+            # 两次 406 各冷一个号 300s，聊天池一度只剩 1 个号）。
+            if model:
+                until = time.time() + float(
+                    self.cfg.get("model_404_cooldown_seconds") or 600)
+                acc.model_cooldowns[model] = {
+                    "until": until, "reason": "HTTP 406 账号暂不支持该能力",
+                    "hits": 1}
+                self.log(f"账号 {acc.name} 模型 {model} HTTP 406 → "
+                         f"模型级冷却 600s（不冷却账号）")
+            else:
+                acc.cool(float(self.cfg.get("not_found_cooldown_seconds") or 60),
+                         "soft", acc.last_error)
+                self.log(f"账号 {acc.name} HTTP 406 → 短冷却 60s")
         elif status in (400, 422):
             # 请求本身不合法（上游 invalid_request_error），换一个账号结果
             # 一样 —— 之前的实现会冷却账号 300s，客户端一个坏请求就能把

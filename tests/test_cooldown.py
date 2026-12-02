@@ -111,6 +111,25 @@ class TestGradedCooldown(CooldownTestCase):
         self.pool.report_failure(acc, 404, "not found")
         self.assertLessEqual(acc.cooldown_until - time.time(), 61)
 
+    def test_406_is_model_level_not_account_cooldown(self):
+        # 2026-12-03 实测：生图 406（账号暂不支持图片生成）曾把账号打出
+        # 聊天池 300s。406 是账号能力的永久事实，按 404 的先例只做模型级
+        # 冷却，不冷却账号。
+        acc = self._acc()
+        self.cfg["model_404_cooldown_seconds"] = 600
+        self.pool.report_failure(acc, 406, "当前账号暂不支持图片生成",
+                                 model="doubao-seedream-5.5")
+        self.assertFalse(acc.in_cooldown)
+        self.assertTrue(acc.session_valid)
+        self.assertTrue(acc.model_cooled("doubao-seedream-5.5"))
+        self.assertFalse(acc.model_cooled("deepseek-v4.1-flash-1017"))
+
+    def test_406_without_model_short_cooldown(self):
+        acc = self._acc()
+        self.cfg["not_found_cooldown_seconds"] = 60
+        self.pool.report_failure(acc, 406, "not supported")
+        self.assertLessEqual(acc.cooldown_until - time.time(), 61)
+
     def test_5xx_does_not_cool_the_account(self):
         acc = self._acc()
         self.pool.report_failure(acc, 504, "upstream hiccup")
