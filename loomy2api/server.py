@@ -1351,12 +1351,14 @@ class Handler(BaseHTTPRequestHandler):
             model_out = ""
             created = int(time.time())
             buffer = b""
+            stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
             try:
                 while True:
                     if cancel is not None and cancel.is_set():
                         return last                     # 客户端已走，停掉聚合
                     chunk = resp.read(4096)
                     if not chunk:
+                        stream_eof = True
                         break
                     buffer += chunk
                     while b"\n" in buffer:
@@ -1412,7 +1414,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 gw.pool.release(acc)
                 try:
-                    conn.close()
+                    gw.models_client.release_stream(
+                        conn, resp, "chat/completions",
+                        acc.proxy or None, stream_eof)
                 except Exception:                       # noqa: BLE001
                     pass
             elapsed = time.time() - started
@@ -2114,6 +2118,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:                       # noqa: BLE001
                     pass
                 return
+        stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
             while True:
                 if self._client_gone():
@@ -2121,6 +2126,7 @@ class Handler(BaseHTTPRequestHandler):
                     return                              # finally 放号、关连接
                 chunk = resp.read(4096)
                 if not chunk:
+                    stream_eof = True
                     break
                 if first_chunk_at is None:
                     first_chunk_at = time.time()
@@ -2166,7 +2172,9 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             gw.pool.release(acc)
             try:
-                conn.close()
+                gw.models_client.release_stream(
+                    conn, resp, "chat/completions",
+                    acc.proxy or None, stream_eof)
             except Exception:                           # noqa: BLE001
                 pass
 
@@ -2360,6 +2368,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         buffer = b""
+        stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
             for event, data in translator.start():
                 emit(event, data)
@@ -2369,6 +2378,7 @@ class Handler(BaseHTTPRequestHandler):
                     return                              # finally 放号、关连接
                 chunk = resp.read(4096)
                 if not chunk:
+                    stream_eof = True
                     break
                 if first_chunk_at is None:
                     first_chunk_at = time.time()
@@ -2408,7 +2418,9 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             gw.pool.release(acc)
             try:
-                conn.close()
+                gw.models_client.release_stream(
+                    conn, resp, "chat/completions",
+                    acc.proxy or None, stream_eof)
             except Exception:                           # noqa: BLE001
                 pass
 

@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from .httpc import json_body, open_stream, request as http_request
+from .httpc import json_body, open_stream, release_stream as http_release_stream, request as http_request
 
 __all__ = ["ModelGateway", "UpstreamError", "build_model_headers"]
 
@@ -336,6 +336,22 @@ class ModelGateway:
             timeout=float(timeout if timeout is not None
                           else (self.cfg.get("stream_idle_timeout") or 120)),
             proxy=self._proxy(proxy))
+
+
+    def release_stream(self, conn, resp, suffix: str,
+                       proxy: Optional[str] = None, clean: bool = False):
+        """Finish a stream connection: pool it again on clean EOF, else close.
+
+        ``clean`` must only be True when the body was read to EOF — see
+        :func:`httpc.release_stream`. Callers pass it from the read loop's
+        EOF break, never from error/cancel paths.
+        """
+        try:
+            hdrs = dict(resp.getheaders()) if resp is not None else {}
+        except Exception:                                   # noqa: BLE001
+            hdrs = {}
+        http_release_stream(conn, self._url(suffix), self._proxy(proxy),
+                            clean, hdrs)
 
 
 def extract_usage(obj: Any) -> Dict[str, Any]:

@@ -17,7 +17,7 @@ import threading
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-__all__ = ["request", "open_stream", "HttpResult"]
+__all__ = ["request", "open_stream", "release_stream", "HttpResult"]
 
 _SSL_CTX = None
 _SSL_LOCK = threading.Lock()
@@ -184,17 +184,63 @@ def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = Non
                 proxy: str = ""):
     """Open a connection without consuming the body → ``(conn, response)``.
 
-    The caller owns both objects and must close the connection.
+    Reuses a pooled keep-alive connection when one is available (no proxy),
+    so streamed calls skip the ~1.4s fresh TLS handshake (2026-12-03 实测：
+    华为 → loomyad 全新连接 1.35–1.98s/次）。The caller owns both objects
+    and must finish them with :func:`release_stream` — clean EOF pools the
+    connection again, anything else closes it.
     """
-    conn = _connect(url, timeout, proxy)
+    key = _pool_key(url, proxy) if not proxy else None
+    conn = _checkout(key, timeout) if key else None
+    pooled = conn is not None
+    if conn is None:
+        conn = _connect(url, timeout, proxy)
     try:
         conn.request(method, _path_with_query(url), body=body,
                      headers=headers or {})
         resp = conn.getresponse()
     except Exception:
-        conn.close()
-        raise
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if pooled:
+            # 池子里捞出来的死连接：换一条新的再试一次（与 request 同款；
+            # _sock_dead 探针已拦住大多数，漏网的在这里兜底）。
+            conn = _connect(url, timeout, proxy)
+            conn.request(method, _path_with_query(url), body=body,
+                         headers=headers or {})
+            resp = conn.getresponse()
+        else:
+            raise
     return conn, resp
+
+
+def release_stream(conn, url: str, proxy: str, clean: bool,
+                   resp_headers: Optional[Dict[str, str]] = None) -> None:
+    """Finish a stream connection: pool it again, or close it.
+
+    Only pass ``clean=True`` when the response body was read to EOF
+    (``resp.read()`` returned ``b""``). A half-read stream still has
+    unread bytes buffered and must never be pooled — the next checkout
+    would read stale SSE data. Errors, cancels and client disconnects
+    are all ``clean=False``.
+    """
+    if conn is None:
+        return
+    if not clean or proxy:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    try:
+        _checkin(_pool_key(url, proxy), conn, resp_headers or {})
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def json_body(obj) -> Tuple[bytes, Dict[str, str]]:
