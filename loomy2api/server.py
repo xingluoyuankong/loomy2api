@@ -548,6 +548,23 @@ class Gateway:
 # ------------------------------------------------------------------ handler
 
 
+def _rate_backoff(gw, acc_name: str, model: str, hits: int) -> bool:
+    """429 退避 + 止损（2026-11-26）：上游 429 原文是“模型服务当前繁忙”
+    （rate_limit_error，模型级），同模型换号也一样 429；同一请求 1 秒内
+    撞穿 3 个号只会把全池都打进 600~1200s 模型冷却。第 1 次 429 后退避
+    N 秒再换号；第 2 次直接停，不再烧第 3 个号。返回 True=继续换号，
+    False=停止，直接把 429 回给客户端。"""
+    backoff = float(gw.cfg.get("retry_429_backoff_seconds") or 8)
+    if hits >= 2:
+        gw.log(f"[call] {acc_name} {model} http=429 已连撞 {hits} 次"
+               f"（模型级繁忙，换号无用），停止换号")
+        return False
+    gw.log(f"[call] {acc_name} {model} http=429 模型级繁忙，"
+           f"退避 {backoff:.0f}s 后再换号重试")
+    time.sleep(backoff)
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "loomy2api"
@@ -1272,6 +1289,7 @@ class Handler(BaseHTTPRequestHandler):
         sreq["stream"] = True
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
+        rate_hits = 0
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             if cancel is not None and cancel.is_set():
                 return last                             # 客户端已走，不换号重试
@@ -1304,6 +1322,10 @@ class Handler(BaseHTTPRequestHandler):
                                 latency=time.time() - started, kind="chat",
                                 error=reason, proxy=acc.proxy)
                 gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status == 429:
+                    rate_hits += 1
+                    if not _rate_backoff(gw, acc.name, model, rate_hits):
+                        break
                 continue
 
             content_parts: list = []
@@ -1666,6 +1688,7 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
         pool_err = ""
+        rate_hits = 0
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(model=model)
@@ -1714,6 +1737,10 @@ class Handler(BaseHTTPRequestHandler):
             last = (status, data)
             if status in self.FATAL_REQUEST:        # not an account problem
                 break
+            if status == 429:
+                rate_hits += 1
+                if not _rate_backoff(gw, acc.name, model, rate_hits):
+                    break
         if not last[1]:
             return (503, json.dumps(
                 {"error": {"message": pool_err or "无可用账号 / no usable account",
@@ -1805,6 +1832,7 @@ class Handler(BaseHTTPRequestHandler):
             tried: list = []
             last: Tuple[int, bytes] = (0, b"")
             pool_err = ""
+            rate_hits = 0
             for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
                 try:
                     acc = gw.pool.acquire(exclude=tried, model=model,
@@ -1859,6 +1887,10 @@ class Handler(BaseHTTPRequestHandler):
                     gw.pool.report_failure(acc, status, reason, model=model)
                     if skey:
                         gw.pool.sticky.unbind(skey, acc.name)   # 失败解绑
+                    if status == 429:
+                        rate_hits += 1
+                        if not _rate_backoff(gw, acc.name, model, rate_hits):
+                            break
                 else:
                     # upstream hiccup (502/504/500) — do NOT punish the account
                     gw.pool.report_failure(acc, status, reason, model=model)
@@ -1925,6 +1957,9 @@ class Handler(BaseHTTPRequestHandler):
         first_chunk = b""
         probe_started = time.time()
         first_chunk_at = None
+        rate_hits = 0
+        stop_429 = False
+        last_429_data = None
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
@@ -1983,12 +2018,25 @@ class Handler(BaseHTTPRequestHandler):
                 gw.pool.report_failure(acc, resp.status, reason, model=model)
                 if skey:
                     gw.pool.sticky.unbind(skey, acc.name)
+                if resp.status == 429:
+                    rate_hits += 1
+                    last_429_data = data
+                    if not _rate_backoff(gw, acc.name, model, rate_hits):
+                        stop_429 = True
             else:
                 gw.pool.report_failure(acc, resp.status, reason, model=model)
                 gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
             conn = resp = None
+            if stop_429:
+                break
 
+        if last_429_data is not None:
+            try:
+                return self._json(429, json.loads(last_429_data.decode("utf-8")))
+            except Exception:                           # noqa: BLE001
+                return self._error(429, last_429_data[:500].decode("utf-8", "replace"),
+                                   "upstream_error")
         if resp is None:
             return self._error(502, "所有账号都失败了 / all accounts failed",
                                "upstream_error")
