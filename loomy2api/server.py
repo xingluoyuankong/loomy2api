@@ -22,7 +22,7 @@ from . import anthropic as anth
 from .panel import Panel
 from .pool import AccountPool, PoolError
 from .routing import session_key
-from .upstream import ModelGateway, sse_usage, human_usage
+from .upstream import ModelGateway, UpstreamError, sse_usage, human_usage
 from .usage import UsageLedger
 
 __all__ = ["Gateway", "serve"]
@@ -1316,11 +1316,21 @@ class Handler(BaseHTTPRequestHandler):
             tried.append(acc.name)
             started = time.time()
             conn = resp = None
+            first_chunk = b""
             try:
-                conn, resp = gw.models_client.stream(
+                # 首块探测在 stream_probed 里：20s 内没首块就 failover，
+                # 不再像以前那样等满 120s idle 超时（2026-12-06 实锤：
+                # 1017 流式 119s 零字节，客户端先断开，探测根本来不及）。
+                conn, resp, first_chunk = gw.models_client.stream_probed(
                     acc.session, "chat/completions", sreq, extra,
                     proxy=acc.proxy or None,
                     timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
+            except UpstreamError as exc:
+                gw.pool.release(acc)
+                gw.log(f"[call] {acc.name} {model} 长任务流式首字节失败：{exc} → 换账号重试")
+                gw.pool.report_failure(acc, exc.status or 504, str(exc), model=model)
+                last = (exc.status or 504, str(exc).encode("utf-8"))
+                continue
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[call] {acc.name} {model} 长任务流式连接异常：{exc}")
@@ -1350,17 +1360,16 @@ class Handler(BaseHTTPRequestHandler):
             rid = ""
             model_out = ""
             created = int(time.time())
-            buffer = b""
+            # 首块已在 stream_probed 里读出来了，先喂进 buffer，别丢
+            buffer = first_chunk
             stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
             try:
                 while True:
                     if cancel is not None and cancel.is_set():
                         return last                     # 客户端已走，停掉聚合
-                    chunk = resp.read(4096)
-                    if not chunk:
-                        stream_eof = True
-                        break
-                    buffer += chunk
+                    # 先处理 buffer 里已有的完整行——首块探测读出来的那块
+                    # 也在这里处理，否则流一 EOF 就丢了（旧循环是“读完再
+                    # 处理”，首块在循环外读出来后必须先处理一次）。
                     while b"\n" in buffer:
                         line, buffer = buffer.split(b"\n", 1)
                         line = line.strip()
@@ -1399,6 +1408,11 @@ class Handler(BaseHTTPRequestHandler):
                                 slot["name"] += fn["name"]
                             if fn.get("arguments"):
                                 slot["args"] += fn["arguments"]
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        stream_eof = True
+                        break
+                    buffer += chunk
             except (TimeoutError, ConnectionError, OSError) as exc:
                 if cancel is not None and cancel.is_set():
                     return last                         # 客户端已走，不换号重试
@@ -1987,43 +2001,33 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                conn, resp = gw.models_client.stream(
+                # 首块探测在 stream_probed 里：20s 内没首块就 failover，
+                # 不再等满 120s（2026-12-06 实锤：1017 流式 119s 零字节，
+                # 客户端先断开，旧探测根本来不及）。
+                conn, resp, first_chunk = gw.models_client.stream_probed(
                     acc.session, "chat/completions", req, extra,
                     proxy=acc.proxy or None,
                     timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
+            except UpstreamError as exc:
+                gw.pool.release(acc)
+                gw.log(f"[call] {acc.name} {model} stream 首字节失败：{exc} → 换账号重试")
+                gw.usage.record(account=acc.name, model=model, status=504,
+                                kind="chat", error=str(exc),
+                                stream=True, proxy=acc.proxy)
+                gw.pool.report_failure(acc, exc.status or 504, str(exc),
+                                       model=model)
+                conn = resp = None
+                first_chunk = b""
+                continue
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[call] {acc.name} {model} stream 连接异常：{exc}")
                 gw.usage.record(account=acc.name, model=model, status=0, kind="chat",
                                 error=str(exc), stream=True, proxy=acc.proxy)
                 conn = resp = None
+                first_chunk = b""
                 continue
             if resp.status == 200:
-                # 首块探测：此刻响应头还没发给客户端，ttfb 卡死/断流可以
-                # 安全 failover 换账号。之前拿到 200 就发头转发，上游卡住时
-                # 客户端只能干等到自己超时（qwenpaw「老是卡死」实锤）。
-                try:
-                    first_chunk = resp.read(4096)
-                except (TimeoutError, ConnectionError, OSError) as exc:
-                    conn.close()
-                    gw.pool.release(acc)
-                    gw.log(f"[call] {acc.name} {model} stream 首字节超时/异常："
-                           f"{type(exc).__name__}: {exc} → 换账号重试")
-                    gw.usage.record(account=acc.name, model=model, status=504,
-                                    kind="chat", error=f"ttfb {exc}",
-                                    stream=True, proxy=acc.proxy)
-                    gw.pool.report_failure(acc, 504, f"stream ttfb: {exc}",
-                                           model=model)
-                    conn = resp = None
-                    continue
-                if not first_chunk:
-                    # 上游秒关空流 → 视同故障换账号
-                    conn.close()
-                    gw.pool.release(acc)
-                    gw.log(f"[call] {acc.name} {model} stream 空流 → 换账号重试")
-                    gw.pool.report_failure(acc, 504, "stream empty", model=model)
-                    conn = resp = None
-                    continue
                 first_chunk_at = time.time()
                 break
             data = resp.read()
@@ -2297,6 +2301,8 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         conn = resp = None
         acc = None
+        first_chunk = b""
+        first_chunk_at: Optional[float] = None
         started = time.time()
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
@@ -2308,10 +2314,23 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                conn, resp = gw.models_client.stream(
+                # 首块探测在 stream_probed 里：20s 内没首块就换账号。
+                # 这条路以前没有探测——拿到 200 就发头，首块卡住时客户端
+                # 只能干等到自己超时（chat 直通路 2026-12-06 同款实锤）。
+                conn, resp, first_chunk = gw.models_client.stream_probed(
                     acc.session, "chat/completions", payload,
                     proxy=acc.proxy or None,
                     timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
+            except UpstreamError as exc:
+                gw.pool.release(acc)
+                gw.log(f"[messages] {acc.name} {model} stream 首字节失败：{exc} → 换账号重试")
+                gw.usage.record(account=acc.name, model=model, status=504,
+                                kind="messages", error=str(exc), stream=True,
+                                proxy=acc.proxy)
+                gw.pool.report_failure(acc, exc.status or 504, str(exc), model=model)
+                conn = resp = None
+                first_chunk = b""
+                continue
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[messages] {acc.name} {model} stream 连接异常：{exc}")
@@ -2319,8 +2338,10 @@ class Handler(BaseHTTPRequestHandler):
                                 kind="messages", error=str(exc), stream=True,
                                 proxy=acc.proxy)
                 conn = resp = None
+                first_chunk = b""
                 continue
             if resp.status == 200:
+                first_chunk_at = time.time()
                 break
             data = resp.read()
             conn.close()
@@ -2352,7 +2373,6 @@ class Handler(BaseHTTPRequestHandler):
         # 服务了哪个模型，所以先按对外 id 发；静默回落在这个流式路径里无法
         # 事后纠正（非流式路径会如实报被服务的模型）。
         translator = anth.StreamTranslator(gw.outward_model_id(requested))
-        first_chunk_at: Optional[float] = None
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -2367,7 +2387,8 @@ class Handler(BaseHTTPRequestHandler):
                 .encode("utf-8"))
             self.wfile.flush()
 
-        buffer = b""
+        # 首块已在 stream_probed 里读出来了，先喂进 buffer，别丢
+        buffer = first_chunk
         stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
             for event, data in translator.start():
@@ -2376,13 +2397,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self._client_gone():
                     gw.log(f"[messages] {acc.name} {model} client disconnected")
                     return                              # finally 放号、关连接
-                chunk = resp.read(4096)
-                if not chunk:
-                    stream_eof = True
-                    break
-                if first_chunk_at is None:
-                    first_chunk_at = time.time()
-                buffer += chunk
+                # 先处理 buffer 里已有的完整行（首块探测读出来的那块），
+                # 再读下一块——否则流一 EOF 首块就丢了。
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     line = line.strip()
@@ -2397,6 +2413,13 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     for event, data in translator.feed(obj):
                         emit(event, data)
+                chunk = resp.read(4096)
+                if not chunk:
+                    stream_eof = True
+                    break
+                if first_chunk_at is None:
+                    first_chunk_at = time.time()
+                buffer += chunk
             for event, data in translator.finish():
                 emit(event, data)
             elapsed = time.time() - started

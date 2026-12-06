@@ -12,6 +12,7 @@ import json
 import select
 import socket
 import ssl
+import time
 from http.client import HTTPConnection, HTTPSConnection
 import threading
 from typing import Dict, Optional, Tuple
@@ -31,8 +32,14 @@ def _ssl_context():
     return _SSL_CTX
 
 _POOL_LOCK = threading.Lock()
-_POOL = {}
+_POOL = {}  # key -> [(conn, checked_in_monotonic), ...]
 _POOL_MAX_PER_HOST = 8
+# 池内连接闲置超过这个时间不再复用。2026-12-06 实锤：1017 流式两次在
+# 119s/127s 内零字节、客户端先断开——最可疑的就是池子里躺了很久的连接
+# 被中间设备悄悄丢掉而不发 FIN，_sock_dead 探针看不出来，请求发进去就
+# 石沉大海。流量稀疏时池子基本是空的（本来也复用不上），高峰突发时连接
+# 都是新鲜的，所以这个上限几乎不损失复用收益。
+_POOL_MAX_IDLE_SECONDS = 60
 
 def _pool_key(url, proxy):
     u = _split(url)
@@ -62,7 +69,15 @@ def _checkout(key, timeout):
     with _POOL_LOCK:
         lst = _POOL.get(key)
         while lst:
-            conn = lst.pop()
+            conn, checked_in = lst.pop()
+            if time.monotonic() - checked_in > _POOL_MAX_IDLE_SECONDS:
+                # 闲置太久：中间设备可能已悄悄丢掉这条连接而不发 FIN，
+                # 探针看不出来；直接丢掉，别拿它发请求。
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
             if not _sock_dead(getattr(conn, "sock", None)):
                 break
             try:
@@ -94,7 +109,7 @@ def _checkin(key, conn, resp_headers):
             if len(lst) >= _POOL_MAX_PER_HOST:
                 conn.close()
             else:
-                lst.append(conn)
+                lst.append((conn, time.monotonic()))
     except Exception:
         try:
             conn.close()
@@ -181,7 +196,8 @@ def request(url: str, *, method: str = "GET", headers: Optional[dict] = None,
 
 def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = None,
                 body: Optional[bytes] = None, timeout: float = 120,
-                proxy: str = ""):
+                first_timeout: Optional[float] = None, proxy: str = "",
+                force_fresh: bool = False):
     """Open a connection without consuming the body → ``(conn, response)``.
 
     Reuses a pooled keep-alive connection when one is available (no proxy),
@@ -189,12 +205,24 @@ def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = Non
     华为 → loomyad 全新连接 1.35–1.98s/次）。The caller owns both objects
     and must finish them with :func:`release_stream` — clean EOF pools the
     connection again, anything else closes it.
+
+    ``first_timeout`` 是首字节探测的时限：第一次尝试（无论池化还是新建）
+    用这个 socket 超时等响应头；返回时 socket 仍保持这个时限，调用方读
+    到首块后再把超时恢复成 ``timeout``（稳态读用长时限）。默认等于
+    ``timeout``（不探测）。``force_fresh`` 跳过连接池直接新建连接——首块
+    探测超时后，同一账号用新连接再试一次时用。
+
+    返回的连接上挂 ``_loomy_pooled``（这次是否用了池化连接），供调用方
+    在日志和重试决策里用。
     """
     key = _pool_key(url, proxy) if not proxy else None
-    conn = _checkout(key, timeout) if key else None
+    open_timeout = float(first_timeout) if first_timeout is not None else float(timeout)
+    conn = None
+    if key and not force_fresh:
+        conn = _checkout(key, open_timeout)
     pooled = conn is not None
     if conn is None:
-        conn = _connect(url, timeout, proxy)
+        conn = _connect(url, open_timeout, proxy)
     try:
         conn.request(method, _path_with_query(url), body=body,
                      headers=headers or {})
@@ -206,13 +234,20 @@ def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = Non
             pass
         if pooled:
             # 池子里捞出来的死连接：换一条新的再试一次（与 request 同款；
-            # _sock_dead 探针已拦住大多数，漏网的在这里兜底）。
-            conn = _connect(url, timeout, proxy)
+            # _sock_dead 探针已拦住大多数，漏网的在这里兜底）。新连接的
+            # 响应头也按首字节时限等——上游真慢时由调用方换账号，不在这里
+            # 把单次尝试拖到 120s。
+            conn = _connect(url, open_timeout, proxy)
             conn.request(method, _path_with_query(url), body=body,
                          headers=headers or {})
             resp = conn.getresponse()
+            pooled = False
         else:
             raise
+    try:
+        conn._loomy_pooled = pooled
+    except Exception:
+        pass
     return conn, resp
 
 

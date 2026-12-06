@@ -324,7 +324,9 @@ class ModelGateway:
     def stream(self, session: str, suffix: str, payload: Dict[str, Any],
                extra_headers: Optional[Dict[str, str]] = None,
                proxy: Optional[str] = None,
-               timeout: Optional[float] = None):
+               timeout: Optional[float] = None,
+               first_timeout: Optional[float] = None,
+               force_fresh: bool = False):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return open_stream(
             self._url(suffix), method="POST",
@@ -335,7 +337,78 @@ class ModelGateway:
             # 长任务不受影响。之前默认 3600s。
             timeout=float(timeout if timeout is not None
                           else (self.cfg.get("stream_idle_timeout") or 120)),
+            # 首字节探测时限：第一次尝试用这个超时等响应头，返回时 socket
+            # 仍保持这个时限，调用方读到首块后恢复成上面的稳态时限。
+            # 不传时等于 timeout（不探测，旧行为）。
+            first_timeout=first_timeout,
+            force_fresh=force_fresh,
             proxy=self._proxy(proxy))
+
+    def stream_probed(self, session: str, suffix: str, payload: Dict[str, Any],
+                      extra_headers: Optional[Dict[str, str]] = None,
+                      proxy: Optional[str] = None,
+                      timeout: Optional[float] = None,
+                      first_timeout: Optional[float] = None):
+        """打开流并在短时限内读到首块才算成功。
+
+        2026-12-06 实锤：1017 流式两次在 119s/127s 内零字节，客户端先断开，
+        而网关的首块探测用的是 120s  idle 超时，根本来不及换账号。首块探测
+        必须用短时限（默认 20s，``stream_first_chunk_timeout`` 可配），超时
+        立即 failover；池化连接超时时先在同一账号上用新连接再试一次（连接
+        可能已悄悄断掉，账号本身没问题），再失败才换账号。
+
+        成功返回 ``(conn, resp, first_chunk)``，且已把 socket 超时恢复成
+        稳态时限；非 200 时返回 ``(conn, resp, b"")``（不探测，调用方按
+        状态码走现有重试）；失败时连接已关闭，抛 UpstreamError（504），
+        调用方按现有逻辑换账号。
+        """
+        idle = float(timeout if timeout is not None
+                     else (self.cfg.get("stream_idle_timeout") or 120))
+        first = float(first_timeout if first_timeout is not None
+                      else (self.cfg.get("stream_first_chunk_timeout") or 20))
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                conn, resp = self.stream(
+                    session, suffix, payload, extra_headers,
+                    proxy=proxy, timeout=idle, first_timeout=first,
+                    force_fresh=(attempt == 1))
+            except Exception as exc:                    # noqa: BLE001
+                # 打开就失败：池化连接在 getresponse 时超时/断开，
+                # open_stream 内部已用新连接重试过一次；再失败就是上游
+                # 真有问题，交给调用方换账号。
+                raise UpstreamError(f"stream 连接异常：{exc}", 504) from exc
+            if resp.status != 200:
+                return conn, resp, b""
+            pooled = bool(getattr(conn, "_loomy_pooled", False))
+            try:
+                first_chunk = resp.read(4096)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                last_exc = exc
+                if attempt == 0 and pooled:
+                    continue  # 同一账号换新连接再试一次
+                raise UpstreamError(f"stream 首字节超时/异常：{exc}", 504) from exc
+            if not first_chunk:
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                last_exc = RuntimeError("stream empty")
+                if attempt == 0 and pooled:
+                    continue
+                raise UpstreamError("stream 空流", 504)
+            # 首块到手：把 socket 超时恢复成稳态时限，后续读块不再受探测时限约束。
+            try:
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.settimeout(idle)
+            except Exception:                           # noqa: BLE001
+                pass
+            return conn, resp, first_chunk
+        raise UpstreamError(f"stream 首字节超时/异常：{last_exc}", 504)
 
 
     def release_stream(self, conn, resp, suffix: str,
