@@ -113,13 +113,34 @@ def _estimate_tokens(messages, tools):
         # encode('ascii', 'ignore') 只保留 ord <= 127 的字符，
         # 其长度即 ASCII 字符数，其余均为非 ASCII 字符。
         ascii_n = len(text.encode('ascii', 'ignore'))
-        total += (len(text) - ascii_n) + ascii_n // 4
+        # 非 ASCII 字符按 0.7 token 计：2026-12-06 实测，9240 字中文正文
+        # 上游实计 6003 prompt token（0.65 字/token），旧的 1.0 估算
+        # 高估约 1.5 倍，曾导致 12-03 一次 1,086,020 估算触发压缩、丢了
+        # 958 条消息，而实际约 700K 根本没到 891K 的压缩线。0.7 留一点
+        # 余量；宁可少压一点（上游超限会明确 400），不静默丢上下文。
+        total += int((len(text) - ascii_n) * 0.7) + ascii_n // 4
     if tools:
         try:
             total += len(json.dumps(tools, ensure_ascii=False)) // 4
         except Exception:
             pass
     return total
+
+
+def _use_keepalive_path(orig_max: int, est_prompt: int, cfg) -> bool:
+    """非流式请求是否走 chunked + 保活的长任务路。
+
+    触发条件（任一成立）：客户端原始输出上限大，或输入 prompt 大。
+    只看输出上限不够：大 prompt 小 cap 的请求同样在 prefill 上花
+    几十秒——2026-12-06 实测 prefill 约 600 tok/s，30K 输入约 50s，
+    再叠加生成必超 Cloudflare 60s 504 线。阈值 30000 来自该速度。
+    代价与原长任务路相同：先发 200 头，上游非 200 只能以 200 + 错误
+    body 回，状态码会被掩盖；这是为大任务保活付的代价，注释写明。
+    """
+    min_tok = int(cfg.get("keepalive_min_tokens") or 1500)
+    min_input = int(cfg.get("keepalive_min_input_tokens") or 30000)
+    return orig_max >= min_tok or est_prompt >= min_input
+
 
 def _compress_messages(messages, tools, context_length, max_output, threshold=0.85, target=0.70):
     if not messages or not context_length or context_length <= 0:
@@ -692,8 +713,75 @@ class Handler(BaseHTTPRequestHandler):
             if not r:
                 return False
             return sock.recv(1, socket.MSG_PEEK) == b""
-        except Exception:
+        except Exception:                               # noqa: BLE001
             return True
+
+    def _read_stream_chunk(self, conn, resp, budget: float,
+                           ping_interval: float = 15.0) -> bytes:
+        """读一块上游流；空闲超 ping_interval 就向客户端发 SSE 注释保活。
+
+        用途：首块等待与流中断保活。2026-12-06 实测：6K prompt 的首字
+        在好账号上约 10s，32K prompt 的首字超 30s；Cloudflare 约 60~100s
+        无字节就 504，qoder 约 60s 断开。直通流式路发头后不再静默等，
+        每 15s 一个 ``: ping`` 注释（SSE 客户端直接忽略），budget 秒内
+        没数据抛 TimeoutError，返回 ``b""`` 表示上游 EOF。客户端已断开
+        时抛 ConnectionResetError，调用方按“客户端已断开”收尾。
+
+        实现必须用 select + peek，不能用短 socket 超时 + 重试读：
+        CPython 的 ``http.client`` 在 ``resp.read()`` 超时后会把底层的
+        ``SocketIO`` 毒掉（``_timeout_occurred`` 置位，此后每次读都抛
+        ``OSError: cannot read from timed out object``），而且超时那一
+        刻已进缓冲的数据会丢——2026-12-06 实测，15 字节的 chunk1 在
+        0.5s 超时读里丢了，后续读再也拿不到它。所以这里只在「缓冲里有
+        数据（peek 非阻塞判断）或 select 说 socket 可读」时才调
+        ``resp.read()``，socket 超时全程保持 ``budget``（只防真死流），
+        绝不用短时限去轮询。
+        """
+        gw = self.gateway
+        deadline = time.time() + budget
+        sock = gw.models_client.live_socket(conn, resp)
+        # socket 超时改成 budget：读块只在有数据时发生，超时即真死流。
+        gw.models_client.set_stream_timeout(conn, budget, resp)
+        while True:
+            if sock is not None:
+                # 缓冲里已有数据（上游一次发得多时 BufferedReader 会把
+                # 多余字节留在缓冲里，select 看不到它们）：直接读。
+                try:
+                    sock.settimeout(0)  # peek 非阻塞：空缓冲立刻回 b""
+                    has_buffered = bool(resp.fp.peek(1))
+                except Exception:                   # noqa: BLE001
+                    has_buffered = False
+                finally:
+                    try:
+                        sock.settimeout(budget)
+                    except Exception:               # noqa: BLE001
+                        pass
+                if has_buffered:
+                    return resp.read(4096)
+                # 缓冲为空：select 等 socket 数据，ping_interval 一到就保活。
+                try:
+                    r, _, _ = select.select([sock], [], [], ping_interval)
+                except Exception:                   # noqa: BLE001
+                    r = []
+                if r:
+                    return resp.read(4096)
+            else:
+                # 拿不到 socket（极少见）：退化成带 budget 超时的直接读。
+                # 读超时即流已死，直接报超时，不重试（重试会撞上 CPython
+                # 的 reader 毒化：超时后每次读都抛 OSError）。
+                try:
+                    return resp.read(4096)
+                except (TimeoutError, OSError) as exc:
+                    raise TimeoutError(f"上游 {budget:.0f}s 无数据") from exc
+            if self._client_gone():
+                raise ConnectionResetError("client disconnected")
+            if time.time() >= deadline:
+                raise TimeoutError(f"上游 {budget:.0f}s 无数据")
+            try:
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                raise ConnectionResetError("client disconnected")
 
     def _run_with_keepalive(self, fn, interval: float = 15.0,
                             cancel: Optional[threading.Event] = None):
@@ -1317,24 +1405,23 @@ class Handler(BaseHTTPRequestHandler):
             started = time.time()
             conn = resp = None
             first_chunk = b""
+            idle = float(gw.cfg.get("stream_idle_timeout") or 120)
+            first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
             try:
-                # 首块探测在 stream_probed 里：20s 内没首块就 failover，
-                # 不再像以前那样等满 120s idle 超时（2026-12-06 实锤：
-                # 1017 流式 119s 零字节，客户端先断开，探测根本来不及）。
-                conn, resp, first_chunk = gw.models_client.stream_probed(
+                # 两段式打开（与直通流式路同款）：只等响应头（20s），头不到
+                # = 连接已死，换账号；首块耐心等满 idle——这条路是长任务
+                # 聚合，外层 keepalive 线程在给客户端喂空白块，慢 prefill
+                # 合法，不能用 20s 首块探测砍掉（2026-12-06 15:48 实测：
+                # 32K prompt 首字超 30s）。
+                conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", sreq, extra,
                     proxy=acc.proxy or None,
-                    timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
-            except UpstreamError as exc:
-                gw.pool.release(acc)
-                gw.log(f"[call] {acc.name} {model} 长任务流式首字节失败：{exc} → 换账号重试")
-                gw.pool.report_failure(acc, exc.status or 504, str(exc), model=model)
-                last = (exc.status or 504, str(exc).encode("utf-8"))
-                continue
+                    timeout=idle, first_timeout=first_timeout)
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
-                gw.log(f"[call] {acc.name} {model} 长任务流式连接异常：{exc}")
-                last = (502, str(exc).encode("utf-8"))
+                gw.log(f"[call] {acc.name} {model} 长任务流式连接异常：{exc} → 换账号重试")
+                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                last = (504, str(exc).encode("utf-8"))
                 continue
             if resp.status != 200:
                 data = resp.read()
@@ -1351,6 +1438,23 @@ class Handler(BaseHTTPRequestHandler):
                     if not _rate_backoff(gw, acc.name, model, rate_hits):
                         break
                 continue
+            # 首块：耐心读满 idle（外层 keepalive 在顶客户端），超时/空流
+            # 按上游失败 failover 换账号。
+            gw.models_client.set_stream_timeout(conn, idle, resp)
+            try:
+                first_chunk = resp.read(4096)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                gw.pool.release(acc)
+                gw.log(f"[call] {acc.name} {model} 长任务流式首字节超时：{exc} → 换账号重试")
+                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                last = (504, str(exc).encode("utf-8"))
+                continue
+            if not first_chunk:
+                gw.pool.release(acc)
+                gw.log(f"[call] {acc.name} {model} 长任务流式上游空流 → 换账号重试")
+                gw.pool.report_failure(acc, 504, "upstream empty stream", model=model)
+                last = (504, b"upstream empty stream")
+                continue
 
             content_parts: list = []
             reason_parts: list = []
@@ -1360,7 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
             rid = ""
             model_out = ""
             created = int(time.time())
-            # 首块已在 stream_probed 里读出来了，先喂进 buffer，别丢
+            # 首块已在上面耐心读出来了，先喂进 buffer，别丢
             buffer = first_chunk
             stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
             try:
@@ -1468,9 +1572,10 @@ class Handler(BaseHTTPRequestHandler):
         """OpenAI Responses API（``/v1/responses``）最小兼容层。
 
         上游只有 chat/completions；这里把 Responses 请求转成 chat 请求调
-        上游，再把结果包回 Responses 形状（非流式直接回 JSON；流式用
-        SSE 事件流伪流式下发）。之前该路径直接 404，带 key 的客户端
-        （如 Codex CLI）每打一次就是一条 WARN + 404。
+        上游，再把结果包回 Responses 形状（非流式直接回 JSON；流式走
+        ``_responses_stream`` 真流式下发，首帧一到就发，不再整条等完
+        才回放）。之前该路径直接 404，带 key 的客户端（如 Codex CLI）
+        每打一次就是一条 WARN + 404。
         """
         gw = self.gateway
         req = self._read_json()
@@ -1563,6 +1668,8 @@ class Handler(BaseHTTPRequestHandler):
             chat_req["reasoning_effort"] = req["reasoning_effort"]
 
         self._maybe_compress(chat_req, model)
+        if req.get("stream"):
+            return self._responses_stream(chat_req, model, requested_raw)
         status, data = self._chat_upstream(chat_req, model, tag="responses")
         if status != 200:
             try:
@@ -1580,23 +1687,80 @@ class Handler(BaseHTTPRequestHandler):
         resp = self._responses_from_chat(
             obj, gw.display_model(requested_raw, obj.get("model") or ""))
 
-        if not req.get("stream"):
-            return self._json(200, resp)
+        return self._json(200, resp)
 
-        # 伪流式：上游一次性返回，这里按 Responses SSE 事件序列下发。
-        # 大多数客户端只需要事件帧结构，对逐 token 真流式不做强依赖。
-        def _evt(name: str, payload: dict) -> bool:
+    def _responses_stream(self, chat_req: Dict[str, Any], model: str,
+                          requested: str = "") -> None:
+        """Responses 流式：上游 chat SSE 到一块，立刻翻成 Responses 事件发一块。
+
+        真流式，不再等整条聚合完才回放（旧的伪流式在长任务里让客户端
+        全程零字节，直到最后才爆发——和 chat 直通路 2026-12-06 的
+        119s 零字节 502 同款）。打开方式与 ``_chat_stream`` 一致：
+        响应头 20s 内不到就换账号；200 一到发 ``response.created``，
+        首块用心跳等满 120s；思考增量发 ``reasoning_summary_text.delta``，
+        正文增量发 ``output_text.delta``，最后发 ``response.completed``。
+        工具调用增量先攒着，结束前一次性发 function_call 事件（上游
+        发工具调用时本就是整块给的）。
+        """
+        gw = self.gateway
+        sreq = dict(chat_req)
+        sreq["stream"] = True
+        tried: list = []
+        conn = resp = None
+        acc = None
+        started = time.time()
+        first_chunk_at = None
+        idle = float(gw.cfg.get("stream_idle_timeout") or 120)
+        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+        ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
+        for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
-                self.wfile.write(
-                    f"event: {name}\ndata: ".encode("utf-8")
-                    + json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    + b"\n\n")
-                self.wfile.flush()
-                return True
-            except (BrokenPipeError, ConnectionResetError,
-                    ConnectionAbortedError, TimeoutError):
-                self.close_connection = True
-                return False
+                acc = gw.pool.acquire(exclude=tried, model=model)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                break
+            tried.append(acc.name)
+            try:
+                conn, resp = gw.models_client.stream_open(
+                    acc.session, "chat/completions", sreq, None,
+                    proxy=acc.proxy or None,
+                    timeout=idle, first_timeout=first_timeout)
+            except Exception as exc:                    # noqa: BLE001
+                gw.pool.release(acc)
+                gw.log(f"[responses] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
+                gw.usage.record(account=acc.name, model=model, status=504,
+                                kind="responses", error=str(exc), stream=True,
+                                proxy=acc.proxy)
+                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                conn = resp = None
+                continue
+            if resp.status == 200:
+                break
+            data = resp.read()
+            conn.close()
+            reason = data[:200].decode("utf-8", "replace")
+            gw.pool.release(acc)
+            gw.pool.report_failure(acc, resp.status, reason, model=model)
+            if resp.status in self.ACCOUNT_FAULT:
+                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
+                       f" → 账号问题，换账号重试")
+            else:
+                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
+                       f" → 上游异常，换账号重试（不冷却该账号）")
+            conn = resp = None
+        if resp is None:
+            return self._json(502, {"error": {
+                "message": "所有账号都失败了 / all accounts failed",
+                "type": "upstream_error", "code": 502}})
+        if resp.status != 200:
+            data = resp.read()
+            conn.close()
+            gw.pool.release(acc)
+            try:
+                return self._json(resp.status, json.loads(data.decode("utf-8")))
+            except Exception:                           # noqa: BLE001
+                return self._error(resp.status, data[:500].decode("utf-8", "replace"),
+                                   "upstream_error")
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1604,59 +1768,265 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.close_connection = True
-        seq = resp.get("output") or []
-        in_prog = dict(resp, status="in_progress")
-        if not _evt("response.created", {"response": in_prog,
-                                         "sequence_number": 0}):
+
+        seq = [0]
+
+        def _evt(name: str, payload: dict) -> bool:
+            try:
+                self.wfile.write(
+                    f"event: {name}\ndata: ".encode("utf-8")
+                    + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    + b"\n\n")
+                self.wfile.flush()
+                seq[0] += 1
+                return True
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+                return False
+
+        resp_obj: Dict[str, Any] = {
+            "id": "resp_" + uuid.uuid4().hex[:24], "object": "response",
+            "created_at": int(time.time()), "status": "in_progress",
+            "model": gw.outward_model_id(requested), "output": [],
+            "output_text": "", "error": None, "incomplete_details": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0,
+                      "total_tokens": 0,
+                      "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens_details": {"reasoning_tokens": 0}},
+        }
+        if not _evt("response.created", {"response": resp_obj,
+                                         "sequence_number": seq[0]}):
+            gw.pool.release(acc)
+            try:
+                conn.close()
+            except Exception:                           # noqa: BLE001
+                pass
             return
-        n = 1
-        text_all = ""
-        for item in seq:
-            if not _evt("response.output_item.added",
-                        {"output_index": seq.index(item), "item": item,
-                         "sequence_number": n}):
+
+        content_parts: list = []
+        reason_parts: list = []
+        tools: Dict[int, Dict[str, str]] = {}
+        finish = ""
+        usage: Dict[str, Any] = {}
+        rid = ""
+        model_out = ""
+        created = int(time.time())
+        reason_id = "rs_" + uuid.uuid4().hex[:24]
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        reason_open = False
+        reason_out_index = 0
+        msg_open = False
+        msg_out_index = 0  # _feed 里按思考是否先开动态定（0 或 1）
+
+        def _feed(obj: Dict[str, Any]) -> bool:
+            """处理一个上游 chat chunk，增量发 Responses 事件。"""
+            nonlocal finish, rid, model_out, created, reason_open, msg_open, msg_out_index
+            if obj.get("id"):
+                rid = obj["id"]
+            if obj.get("created"):
+                created = obj["created"]
+            if obj.get("model"):
+                model_out = obj["model"]
+            if obj.get("usage"):
+                usage.update(obj["usage"])
+            ch = (obj.get("choices") or [{}])[0]
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+            d = ch.get("delta") or {}
+            if d.get("reasoning_content"):
+                if not reason_open:
+                    reason_open = True
+                    if not _evt("response.output_item.added", {
+                            "output_index": reason_out_index,
+                            "item": {"type": "reasoning", "id": reason_id,
+                                     "summary": []},
+                            "sequence_number": seq[0]}):
+                        return False
+                    if not _evt("response.reasoning_summary_part.added", {
+                            "item_id": reason_id,
+                            "output_index": reason_out_index,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": ""},
+                            "sequence_number": seq[0]}):
+                        return False
+                reason_parts.append(d["reasoning_content"])
+                if not _evt("response.reasoning_summary_text.delta", {
+                        "item_id": reason_id,
+                        "output_index": reason_out_index,
+                        "summary_index": 0,
+                        "delta": d["reasoning_content"],
+                        "sequence_number": seq[0]}):
+                    return False
+            if d.get("content"):
+                if not msg_open:
+                    msg_open = True
+                    # 思考先开时消息排第 1，否则消息就是第 0 项。
+                    msg_out_index = 1 if reason_open else 0
+                    if not _evt("response.output_item.added", {
+                            "output_index": msg_out_index,
+                            "item": {"type": "message", "id": msg_id,
+                                     "status": "in_progress", "role": "assistant",
+                                     "content": []},
+                            "sequence_number": seq[0]}):
+                        return False
+                content_parts.append(d["content"])
+                if not _evt("response.output_text.delta", {
+                        "type": "output_text", "text": d["content"],
+                        "item_id": msg_id, "output_index": msg_out_index,
+                        "content_index": 0, "sequence_number": seq[0]}):
+                    return False
+            for tc in (d.get("tool_calls") or []):
+                idx = tc.get("index", 0)
+                slot = tools.setdefault(idx, {"name": "", "args": ""})
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["args"] += fn["arguments"]
+            return True
+
+        buffer = b""
+        stream_eof = False
+        try:
+            try:
+                first_chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
+            except TimeoutError as exc:
+                gw.log(f"[responses] {acc.name} {model} stream 首字节超时：{exc}")
+                gw.usage.record(account=acc.name, model=model, status=0,
+                                latency=time.time() - started, kind="responses",
+                                error=str(exc), stream=True, proxy=acc.proxy)
+                _evt("error", {"type": "error",
+                               "message": f"上游首字节超时：{exc}"})
                 return
-            n += 1
-            if item.get("type") == "function_call":
-                if not _evt("response.function_call_arguments.delta",
-                            {"type": "function_call_arguments",
-                             "item_id": item.get("id"),
-                             "output_index": seq.index(item),
-                             "content_index": 0,
-                             "delta": item.get("arguments") or "",
-                             "sequence_number": n}):
+            if not first_chunk:
+                gw.log(f"[responses] {acc.name} {model} stream 上游空流")
+                _evt("error", {"type": "error",
+                               "message": "上游空流 / upstream stream ended without content"})
+                return
+            first_chunk_at = time.time()
+            buffer = first_chunk
+            while True:
+                if self._client_gone():
+                    gw.log(f"[responses] {acc.name} {model} client disconnected")
                     return
-                n += 1
-            if item.get("type") == "message":
-                for part in item.get("content") or []:
-                    if part.get("type") != "output_text":
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    line = line.strip()
+                    if not line.startswith(b"data:"):
                         continue
-                    text = part.get("text") or ""
-                    for i in range(0, len(text), 64):
-                        if not _evt("response.output_text.delta",
-                                    {"type": "output_text",
-                                     "text": text[i:i + 64],
-                                     "item_id": item.get("id"),
-                                     "output_index": seq.index(item),
-                                     "content_index": 0,
-                                     "sequence_number": n}):
-                            return
-                        n += 1
-                    text_all += text
-                    if not _evt("response.output_text.done",
-                                {"type": "output_text", "text": text,
-                                 "item_id": item.get("id"),
-                                 "output_index": seq.index(item),
-                                 "content_index": 0,
-                                 "sequence_number": n}):
+                    payload = line[5:].strip()
+                    if payload == b"[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(payload.decode("utf-8"))
+                    except Exception:                   # noqa: BLE001
+                        continue
+                    if not _feed(obj):
+                        gw.log(f"[responses] {acc.name} {model} client disconnected")
                         return
-                    n += 1
-            if not _evt("response.output_item.done",
-                        {"output_index": seq.index(item), "item": item,
-                         "sequence_number": n}):
-                return
-            n += 1
-        _evt("response.completed", {"response": resp, "sequence_number": n})
+                chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
+                if not chunk:
+                    stream_eof = True
+                    break
+                buffer += chunk
+            # 收尾：先把攒着的工具调用发出去，再按顺序关各项、发 completed。
+            # 工具调用的 output_index 从已开项之后接着排（思考 0、消息 1，
+            # 或无思考时消息 0），不与消息撞号。
+            if reason_open:
+                _evt("response.reasoning_summary_text.done", {
+                    "item_id": reason_id, "output_index": reason_out_index,
+                    "summary_index": 0, "text": "".join(reason_parts),
+                    "sequence_number": seq[0]})
+                _evt("response.output_item.done", {
+                    "output_index": reason_out_index,
+                    "item": {"type": "reasoning", "id": reason_id,
+                             "summary": [{"type": "summary_text",
+                                          "text": "".join(reason_parts)}]},
+                    "sequence_number": seq[0]})
+            out_index = (1 if reason_open else 0) + (1 if msg_open else 0)
+            for i, t in sorted(tools.items()):
+                call_id = "call_" + uuid.uuid4().hex[:24]
+                _evt("response.output_item.added", {
+                    "output_index": out_index,
+                    "item": {"type": "function_call", "id": call_id,
+                             "call_id": call_id, "name": t["name"],
+                             "arguments": t["args"], "status": "completed"},
+                    "sequence_number": seq[0]})
+                _evt("response.function_call_arguments.delta", {
+                    "type": "function_call_arguments", "item_id": call_id,
+                    "output_index": out_index, "content_index": 0,
+                    "delta": t["args"], "sequence_number": seq[0]})
+                _evt("response.function_call_arguments.done", {
+                    "type": "function_call_arguments", "item_id": call_id,
+                    "output_index": out_index, "content_index": 0,
+                    "arguments": t["args"], "sequence_number": seq[0]})
+                _evt("response.output_item.done", {
+                    "output_index": out_index,
+                    "item": {"type": "function_call", "id": call_id,
+                             "call_id": call_id, "name": t["name"],
+                             "arguments": t["args"], "status": "completed"},
+                    "sequence_number": seq[0]})
+                out_index += 1
+            if msg_open:
+                content = "".join(content_parts)
+                _evt("response.output_text.done", {
+                    "type": "output_text", "text": content,
+                    "item_id": msg_id, "output_index": msg_out_index,
+                    "content_index": 0, "sequence_number": seq[0]})
+                _evt("response.output_item.done", {
+                    "output_index": msg_out_index,
+                    "item": {"type": "message", "id": msg_id,
+                             "status": "completed", "role": "assistant",
+                             "content": [{"type": "output_text", "text": content,
+                                          "annotations": []}]},
+                    "sequence_number": seq[0]})
+            # 拼最终 response 对象（与非流式 _responses_from_chat 同构）。
+            _msg = {"role": "assistant",
+                    "content": "".join(content_parts),
+                    "reasoning_content": "".join(reason_parts)}
+            if tools:
+                _msg["tool_calls"] = [
+                    {"id": "call_%d" % i, "type": "function",
+                     "function": {"name": t["name"],
+                                  "arguments": t["args"]}}
+                    for i, t in sorted(tools.items())]
+            obj = {"id": rid or ("chatcmpl-" + uuid.uuid4().hex[:12]),
+                   "object": "chat.completion", "created": created,
+                   "model": model_out,
+                   "choices": [{"index": 0, "message": _msg,
+                                "finish_reason": finish or "stop"}],
+                   "usage": usage}
+            resp_final = self._responses_from_chat(
+                obj, gw.display_model(requested, obj.get("model") or ""))
+            resp_final["status"] = "completed"
+            _evt("response.completed", {"response": resp_final,
+                                        "sequence_number": seq[0]})
+            elapsed = time.time() - started
+            ttfb = (first_chunk_at - started) if first_chunk_at else elapsed
+            gw.pool.report_success(acc, usage, model=model)
+            gw.usage.record(account=acc.name, model=model, status=200, usage=usage,
+                            latency=elapsed, ttfb=ttfb, stream=True,
+                            kind="responses", proxy=acc.proxy)
+            gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s http=200 "
+                   f"{human_usage(usage)}{_rate(usage, elapsed)} "
+                   f"ttfb={ttfb:.2f}s stream")
+        except (BrokenPipeError, ConnectionResetError):
+            gw.log(f"[responses] {acc.name} {model} client disconnected")
+        except Exception as exc:                        # noqa: BLE001
+            gw.log(f"[responses] {acc.name} {model} stream 异常：{exc}")
+            gw.usage.record(account=acc.name, model=model, status=0,
+                            latency=time.time() - started, kind="responses",
+                            error=str(exc), stream=True, proxy=acc.proxy)
+            _evt("error", {"type": "error", "message": str(exc)})
+        finally:
+            gw.pool.release(acc)
+            try:
+                gw.models_client.release_stream(
+                    conn, resp, "chat/completions",
+                    acc.proxy or None, stream_eof)
+            except Exception:                           # noqa: BLE001
+                pass
 
     def _responses_from_chat(self, obj: Dict[str, Any],
                              model: str) -> Dict[str, Any]:
@@ -1939,9 +2309,10 @@ class Handler(BaseHTTPRequestHandler):
                     ensure_ascii=False).encode("utf-8"))
             return last
 
-        # 长任务（输出上限大）→ chunked + 保活，绕开 Cloudflare 60~100s 504
-        min_tok = int(gw.cfg.get("keepalive_min_tokens") or 1500)
-        if _orig_max >= min_tok:
+        # 长任务（输出上限大，或输入 prompt 大）→ chunked + 保活，绕开
+        # Cloudflare 60~100s 504。输入阈值见 _use_keepalive_path。
+        est_prompt = _estimate_tokens(req.get("messages") or [], req.get("tools"))
+        if _use_keepalive_path(_orig_max, est_prompt, gw.cfg):
             self._chunked_open()
             try:
                 # 长任务：内部转流式取数（上游非流式 ~60s 就 504），
@@ -1986,12 +2357,14 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         conn = resp = None
         acc = None
-        first_chunk = b""
         probe_started = time.time()
         first_chunk_at = None
         rate_hits = 0
         stop_429 = False
         last_429_data = None
+        idle = float(gw.cfg.get("stream_idle_timeout") or 120)
+        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+        ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
@@ -2001,34 +2374,26 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                # 首块探测在 stream_probed 里：20s 内没首块就 failover，
-                # 不再等满 120s（2026-12-06 实锤：1017 流式 119s 零字节，
-                # 客户端先断开，旧探测根本来不及）。
-                conn, resp, first_chunk = gw.models_client.stream_probed(
+                # 两段式打开：只等响应头（first_timeout，默认 20s）。头不到
+                # = 连接已死，换账号；头到了说明请求已被接受，首块等待
+                # 由下面发头后的心跳循环接管——慢 prefill 是合法的，不能
+                # 在这里用短时限砍掉（2026-12-06 15:48 实测：6K prompt
+                # 首字约 10s，32K prompt 首字超 30s，旧的 20s 首块探测
+                # 把慢调用全砍成了 502）。
+                conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", req, extra,
                     proxy=acc.proxy or None,
-                    timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
-            except UpstreamError as exc:
+                    timeout=idle, first_timeout=first_timeout)
+            except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
-                gw.log(f"[call] {acc.name} {model} stream 首字节失败：{exc} → 换账号重试")
+                gw.log(f"[call] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
                 gw.usage.record(account=acc.name, model=model, status=504,
                                 kind="chat", error=str(exc),
                                 stream=True, proxy=acc.proxy)
-                gw.pool.report_failure(acc, exc.status or 504, str(exc),
-                                       model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model)
                 conn = resp = None
-                first_chunk = b""
-                continue
-            except Exception as exc:                    # noqa: BLE001
-                gw.pool.release(acc)
-                gw.log(f"[call] {acc.name} {model} stream 连接异常：{exc}")
-                gw.usage.record(account=acc.name, model=model, status=0, kind="chat",
-                                error=str(exc), stream=True, proxy=acc.proxy)
-                conn = resp = None
-                first_chunk = b""
                 continue
             if resp.status == 200:
-                first_chunk_at = time.time()
                 break
             data = resp.read()
             conn.close()
@@ -2081,6 +2446,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.close_connection = True
+        # 发头后立刻一个 : ping：客户端马上看到字节，不再干等；首块
+        # 没来之前每 15s 再发，Cloudflare / qoder 不会因静默掐断。
+        try:
+            self.wfile.write(b": ping\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            gw.log(f"[call] {acc.name} {model} client disconnected")
+            gw.pool.release(acc)
+            try:
+                conn.close()
+            except Exception:                           # noqa: BLE001
+                pass
+            return
 
         usage: Dict[str, Any] = {}
         buffer = b""
@@ -2112,28 +2490,78 @@ class Handler(BaseHTTPRequestHandler):
                 sse_usage(line.strip(), usage)
             return True
 
-        # 首块已经在上面的探测里读出来了 —— 改写后转发给客户端，别丢
-        if first_chunk:
-            if not _emit_lines(first_chunk):
-                gw.log(f"[call] {acc.name} {model} client disconnected")
-                gw.pool.release(acc)
-                try:
-                    conn.close()
-                except Exception:                       # noqa: BLE001
-                    pass
-                return
+        def _send_tail(message: str) -> None:
+            """上游断流/空流时给客户端发收尾帧，别让 SSE 挂在半路。"""
+            try:
+                tail = json.dumps({"error": {
+                    "message": message, "type": "upstream_error",
+                    "code": 504}}, ensure_ascii=False).encode("utf-8")
+                self.wfile.write(b"data: " + tail + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass                                    # 客户端已走，无所谓
+
+        # 首块：心跳等满 idle 预算——上游已接单，慢 prefill 合法，耐心等；
+        # 预算耗尽或上游秒关空流时发收尾帧，不让客户端挂着。
+        try:
+            first_chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
+        except (BrokenPipeError, ConnectionResetError):
+            gw.log(f"[call] {acc.name} {model} client disconnected")
+            gw.pool.release(acc)
+            try:
+                conn.close()
+            except Exception:                           # noqa: BLE001
+                pass
+            return
+        except TimeoutError as exc:
+            gw.log(f"[call] {acc.name} {model} stream 首字节超时：{exc} → 发收尾帧")
+            gw.usage.record(account=acc.name, model=model, status=0,
+                            latency=time.time() - started, kind="chat",
+                            error=str(exc), stream=True, proxy=acc.proxy)
+            _send_tail(f"上游首字节超时 / upstream first byte timeout: {exc}")
+            gw.pool.release(acc)
+            try:
+                gw.models_client.release_stream(
+                    conn, resp, "chat/completions",
+                    acc.proxy or None, False)
+            except Exception:                           # noqa: BLE001
+                pass
+            return
+        if not first_chunk:
+            gw.log(f"[call] {acc.name} {model} stream 上游空流 → 发收尾帧")
+            gw.usage.record(account=acc.name, model=model, status=0,
+                            latency=time.time() - started, kind="chat",
+                            error="upstream empty stream", stream=True,
+                            proxy=acc.proxy)
+            _send_tail("上游空流 / upstream stream ended without content")
+            gw.pool.release(acc)
+            try:
+                gw.models_client.release_stream(
+                    conn, resp, "chat/completions",
+                    acc.proxy or None, False)
+            except Exception:                           # noqa: BLE001
+                pass
+            return
+        first_chunk_at = time.time()
+        if not _emit_lines(first_chunk):
+            gw.log(f"[call] {acc.name} {model} client disconnected")
+            gw.pool.release(acc)
+            try:
+                conn.close()
+            except Exception:                           # noqa: BLE001
+                pass
+            return
         stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
             while True:
                 if self._client_gone():
                     gw.log(f"[call] {acc.name} {model} client disconnected")
                     return                              # finally 放号、关连接
-                chunk = resp.read(4096)
+                chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
                 if not chunk:
                     stream_eof = True
                     break
-                if first_chunk_at is None:
-                    first_chunk_at = time.time()
                 if not _emit_lines(chunk):
                     gw.log(f"[call] {acc.name} {model} client disconnected")
                     return
@@ -2162,17 +2590,8 @@ class Handler(BaseHTTPRequestHandler):
             gw.usage.record(account=acc.name, model=model, status=0,
                             latency=time.time() - started, kind="chat",
                             error=str(exc), stream=True, proxy=acc.proxy)
-            try:
-                tail = json.dumps({"error": {
-                    "message": f"上游流中断（{type(exc).__name__}）"
-                               f"/ upstream stream broken: {exc}",
-                    "type": "upstream_error", "code": 504}},
-                    ensure_ascii=False).encode("utf-8")
-                self.wfile.write(b"data: " + tail + b"\n\n")
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass                                    # 客户端已走，无所谓
+            _send_tail(f"上游流中断（{type(exc).__name__}）"
+                       f"/ upstream stream broken: {exc}")
         finally:
             gw.pool.release(acc)
             try:
@@ -2205,8 +2624,10 @@ class Handler(BaseHTTPRequestHandler):
 
         # 长任务：内部转流式取数再聚合（上游非流式 ~60s 就 504），
         # 拿到 OpenAI JSON 后同样走 anthropic 转换，客户端无感。
-        min_tok = int(gw.cfg.get("keepalive_min_tokens") or 1500)
-        if _orig_max >= min_tok:
+        # 触发条件与 _chat 一致（输出上限大，或输入 prompt 大）。
+        est_prompt = _estimate_tokens(payload.get("messages") or [],
+                                      payload.get("tools"))
+        if _use_keepalive_path(_orig_max, est_prompt, gw.cfg):
             self._chunked_open()
             try:
                 _cancel = threading.Event()
@@ -2301,8 +2722,10 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         conn = resp = None
         acc = None
-        first_chunk = b""
         first_chunk_at: Optional[float] = None
+        idle = float(gw.cfg.get("stream_idle_timeout") or 120)
+        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+        ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
         started = time.time()
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
@@ -2314,34 +2737,22 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                # 首块探测在 stream_probed 里：20s 内没首块就换账号。
-                # 这条路以前没有探测——拿到 200 就发头，首块卡住时客户端
-                # 只能干等到自己超时（chat 直通路 2026-12-06 同款实锤）。
-                conn, resp, first_chunk = gw.models_client.stream_probed(
+                # 两段式打开（与 _chat_stream 同款）：只等响应头，头不到
+                # = 连接已死，换账号；首块由下面发头后的心跳循环等。
+                conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", payload,
                     proxy=acc.proxy or None,
-                    timeout=float(gw.cfg.get("stream_idle_timeout") or 120))
-            except UpstreamError as exc:
+                    timeout=idle, first_timeout=first_timeout)
+            except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
-                gw.log(f"[messages] {acc.name} {model} stream 首字节失败：{exc} → 换账号重试")
+                gw.log(f"[messages] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
                 gw.usage.record(account=acc.name, model=model, status=504,
                                 kind="messages", error=str(exc), stream=True,
                                 proxy=acc.proxy)
-                gw.pool.report_failure(acc, exc.status or 504, str(exc), model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model)
                 conn = resp = None
-                first_chunk = b""
-                continue
-            except Exception as exc:                    # noqa: BLE001
-                gw.pool.release(acc)
-                gw.log(f"[messages] {acc.name} {model} stream 连接异常：{exc}")
-                gw.usage.record(account=acc.name, model=model, status=0,
-                                kind="messages", error=str(exc), stream=True,
-                                proxy=acc.proxy)
-                conn = resp = None
-                first_chunk = b""
                 continue
             if resp.status == 200:
-                first_chunk_at = time.time()
                 break
             data = resp.read()
             conn.close()
@@ -2387,18 +2798,37 @@ class Handler(BaseHTTPRequestHandler):
                 .encode("utf-8"))
             self.wfile.flush()
 
-        # 首块已在 stream_probed 里读出来了，先喂进 buffer，别丢
-        buffer = first_chunk
+        # message_start 先发（Anthropic 协议要求），它本身就是流向客户端
+        # 的字节；首块等待仍由心跳循环顶着，慢 prefill 时每 15s 一个 : ping。
+        buffer = b""
         stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
             for event, data in translator.start():
                 emit(event, data)
+            # 首块：心跳等满 idle 预算（见 _chat_stream 同款说明）。
+            try:
+                first_chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
+            except TimeoutError as exc:
+                gw.log(f"[messages] {acc.name} {model} stream 首字节超时：{exc}")
+                gw.usage.record(account=acc.name, model=model, status=0,
+                                latency=time.time() - started, kind="messages",
+                                error=str(exc), stream=True, proxy=acc.proxy)
+                raise
+            if not first_chunk:
+                gw.log(f"[messages] {acc.name} {model} stream 上游空流")
+                gw.usage.record(account=acc.name, model=model, status=0,
+                                latency=time.time() - started, kind="messages",
+                                error="upstream empty stream", stream=True,
+                                proxy=acc.proxy)
+                raise RuntimeError("upstream empty stream")
+            first_chunk_at = time.time()
+            buffer = first_chunk
             while True:
                 if self._client_gone():
                     gw.log(f"[messages] {acc.name} {model} client disconnected")
                     return                              # finally 放号、关连接
-                # 先处理 buffer 里已有的完整行（首块探测读出来的那块），
-                # 再读下一块——否则流一 EOF 首块就丢了。
+                # 先处理 buffer 里已有的完整行，再读下一块——否则流一 EOF
+                # 首块就丢了。
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     line = line.strip()
@@ -2413,12 +2843,10 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     for event, data in translator.feed(obj):
                         emit(event, data)
-                chunk = resp.read(4096)
+                chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
                 if not chunk:
                     stream_eof = True
                     break
-                if first_chunk_at is None:
-                    first_chunk_at = time.time()
                 buffer += chunk
             for event, data in translator.finish():
                 emit(event, data)

@@ -116,6 +116,9 @@ class FakeUpstream:
                       "capabilities": {"reasoning": True, "function_calling": True}}],
         }
         self.quota = {"balance": 100, "dailyBalance": 50, "availableBalance": 150}
+        #: 首块延迟（秒）：发完响应头后、发第一块 SSE 前先睡这么久，
+        #: 模拟上游慢 prefill（头快、首字慢），供真流式心跳测试用。
+        self.stream_delay = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port = 0
@@ -230,6 +233,8 @@ class FakeUpstream:
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if fake.stream_delay:
+                    time.sleep(fake.stream_delay)
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"role": "assistant",
                                                         "reasoning_content": "think "}}]},

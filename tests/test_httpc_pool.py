@@ -55,6 +55,18 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/slow":
             # 首字节故意拖 3 秒：探测时限必须比它先到
             time.sleep(3)
+        if self.path == "/slow-chunk":
+            # 响应头立刻发，首块拖 2 秒：模拟慢 prefill（头快、首字慢）。
+            # stream_probed 的首块等待必须用稳态时限，不能用 first_timeout 砍。
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(2)
+            self.wfile.write(b'data: {"x": 1}\n\ndata: [DONE]\n\n')
+            self.wfile.flush()
+            return
         if self.path == "/empty":
             self.send_response(200)
             self.send_header("Content-Length", "0")
@@ -187,6 +199,28 @@ class PoolTest(unittest.TestCase):
             gw.stream_probed("sess", slow, {"m": 1})
         self.assertEqual(ctx.exception.status, 504)
         self.assertLess(time.time() - started, 2.0)
+
+    def test_stream_probed_patient_first_chunk(self):
+        # /slow-chunk 头立刻到、首块拖 2 秒：first_timeout=0.5 只约束
+        # 响应头，首块用 idle=5 耐心等，必须成功（2026-12-06 实测：
+        # 32K prompt 首字超 30s，旧的 20s 首块探测把慢 prefill 全砍了）。
+        gw = ModelGateway({"upstream": f"http://127.0.0.1:{self.port}",
+                           "stream_idle_timeout": 5,
+                           "stream_first_chunk_timeout": 0.5})
+        conn, resp, first = gw.stream_probed("sess", "slow-chunk", {"m": 1})
+        self.assertEqual(first, b'data: {"x": 1}\n\ndata: [DONE]\n\n')
+        self.assertEqual(resp.read(), b"")
+        gw.release_stream(conn, resp, "slow-chunk", None, clean=True)
+
+    def test_stream_probed_first_chunk_idle_timeout_raises_504(self):
+        # 首块 2 秒才来，idle=1 等不到：抛 504（池化连接会先在同一账号
+        # 上用新连接再试一次，所以总耗时约 2 秒）。
+        gw = ModelGateway({"upstream": f"http://127.0.0.1:{self.port}",
+                           "stream_idle_timeout": 1,
+                           "stream_first_chunk_timeout": 0.5})
+        with self.assertRaises(UpstreamError) as ctx:
+            gw.stream_probed("sess", "slow-chunk", {"m": 1})
+        self.assertEqual(ctx.exception.status, 504)
 
     def test_stream_probed_empty_stream_raises_504(self):
         gw = ModelGateway({"upstream": f"http://127.0.0.1:{self.port}"})

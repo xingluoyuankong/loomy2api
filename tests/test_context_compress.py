@@ -50,6 +50,17 @@ class CompressTestCase(unittest.TestCase):
         self.assertGreater(_estimate_tokens([msg("user", "你好世界")], None),
                             _estimate_tokens([msg("user", "hi")], None))
 
+    def test_chinese_estimate_calibrated(self):
+        # 2026-12-06 实测：9240 字中文正文上游实计 6003 prompt token
+        # （0.65 token/字），估算器取 0.7（留余量）。9240 字样本的估算
+        # 必须落在 [0.6, 0.8]×字数 之间——旧的 1.0/字高估约 1.5 倍，
+        # 曾导致 12-03 一次 1,086,020 估算误触发压缩、丢了 958 条消息。
+        text = "中文测试" * 2310  # 9240 字
+        self.assertEqual(len(text), 9240)
+        est = _estimate_tokens([msg("user", text)], None)
+        self.assertGreaterEqual(est, int(9240 * 0.6))
+        self.assertLessEqual(est, int(9240 * 0.8))
+
 
 if __name__ == "__main__":
     unittest.main()

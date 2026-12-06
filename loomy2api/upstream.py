@@ -344,23 +344,76 @@ class ModelGateway:
             force_fresh=force_fresh,
             proxy=self._proxy(proxy))
 
+    @staticmethod
+    def live_socket(conn, resp=None):
+        """流连接正在用的 socket（读块 / select 用）。
+
+        上游 keep-alive 时是 ``conn.sock``；上游回了 ``Connection: close``
+        时 CPython 的 ``getresponse()`` 会把 socket 从 conn 上摘掉
+        （``conn.sock`` 为 None），socket 只剩 ``resp.fp.raw._sock``
+        这一条引用。两条都取不到时返回 None。
+        """
+        sock = getattr(conn, "sock", None)
+        if sock is None and resp is not None:
+            raw = getattr(getattr(resp, "fp", None), "raw", None)
+            sock = getattr(raw, "_sock", None)
+        return sock
+
+    @staticmethod
+    def set_stream_timeout(conn, seconds: float, resp=None) -> None:
+        """把流连接的 socket 超时改成给定秒数（心跳循环用短时限轮询）。
+
+        socket 有两条引用，取哪条看上游回了什么（见 ``live_socket``）。
+        2026-12-06 实测：只改 ``conn.sock`` 时，``Connection: close``
+        的上游会让设置静默失败，首块等待仍用 first_timeout（0.5s）
+        超时，而不是 idle（5s），慢 prefill 照样被砍。
+        """
+        sock = ModelGateway.live_socket(conn, resp)
+        try:
+            if sock is not None:
+                sock.settimeout(float(seconds))
+        except Exception:                           # noqa: BLE001
+            pass
+
+    def stream_open(self, session: str, suffix: str, payload: Dict[str, Any],
+                    extra_headers: Optional[Dict[str, str]] = None,
+                    proxy: Optional[str] = None,
+                    timeout: Optional[float] = None,
+                    first_timeout: Optional[float] = None):
+        """只打开流、等响应头，不读首块——供直通式流式路用。
+
+        响应头短时限内不到 = 连接已死（池化连接被中间设备悄悄丢弃），
+        调用方换账号；200 一到，首块等待由调用方接管（发头 + 心跳），
+        不在这里用短时限砍掉慢 prefill。
+        """
+        return self.stream(
+            session, suffix, payload, extra_headers,
+            proxy=proxy, timeout=timeout, first_timeout=first_timeout)
+
     def stream_probed(self, session: str, suffix: str, payload: Dict[str, Any],
                       extra_headers: Optional[Dict[str, str]] = None,
                       proxy: Optional[str] = None,
                       timeout: Optional[float] = None,
                       first_timeout: Optional[float] = None):
-        """打开流并在短时限内读到首块才算成功。
+        """打开流并读到首块才算成功（聚合路专用：非流式长任务内部转流式取数）。
 
-        2026-12-06 实锤：1017 流式两次在 119s/127s 内零字节，客户端先断开，
-        而网关的首块探测用的是 120s  idle 超时，根本来不及换账号。首块探测
-        必须用短时限（默认 20s，``stream_first_chunk_timeout`` 可配），超时
-        立即 failover；池化连接超时时先在同一账号上用新连接再试一次（连接
-        可能已悄悄断掉，账号本身没问题），再失败才换账号。
+        两段时限，分开算——2026-12-06 15:48 实测推翻了上一版的 20s 首块
+        探测：6K prompt 的首字在好账号上约 10s，但 32K prompt 的首字
+        在三个账号上全超 30s（上游 504 + 读超时），20s 探测把“慢 prefill”
+        全砍成了 502，根本等不到首字。正确的分法：
+        - 响应头用短时限（默认 20s，``stream_first_chunk_timeout``）：头
+          不到 = 连接已死，立即 failover；
+        - 首块用稳态时限（``stream_idle_timeout``，默认 120s）：头到了说
+          明请求已被接受，慢 prefill 是合法的，耐心等；聚合路的客户端
+          由 ``_run_with_keepalive`` 的空白保活顶着，不会断开。
+        直通式流式路（chat / Anthropic）不用这个方法，改走
+        ``stream_open`` + 心跳循环：发头后每 15s 发 ``: ping``，首块
+        等满 120s 预算，客户端不断开。
 
-        成功返回 ``(conn, resp, first_chunk)``，且已把 socket 超时恢复成
-        稳态时限；非 200 时返回 ``(conn, resp, b"")``（不探测，调用方按
-        状态码走现有重试）；失败时连接已关闭，抛 UpstreamError（504），
-        调用方按现有逻辑换账号。
+        成功返回 ``(conn, resp, first_chunk)``，socket 超时已是稳态时限；
+        非 200 时返回 ``(conn, resp, b"")``（不探测，调用方按状态码走
+        现有重试）；失败时连接已关闭，抛 UpstreamError（504），调用方
+        按现有逻辑换账号。
         """
         idle = float(timeout if timeout is not None
                      else (self.cfg.get("stream_idle_timeout") or 120))
@@ -381,6 +434,8 @@ class ModelGateway:
             if resp.status != 200:
                 return conn, resp, b""
             pooled = bool(getattr(conn, "_loomy_pooled", False))
+            # 首块用稳态时限等：响应头已到，慢 prefill 合法，不砍。
+            self.set_stream_timeout(conn, idle, resp)
             try:
                 first_chunk = resp.read(4096)
             except (TimeoutError, ConnectionError, OSError) as exc:
@@ -401,12 +456,6 @@ class ModelGateway:
                 if attempt == 0 and pooled:
                     continue
                 raise UpstreamError("stream 空流", 504)
-            # 首块到手：把 socket 超时恢复成稳态时限，后续读块不再受探测时限约束。
-            try:
-                if getattr(conn, "sock", None) is not None:
-                    conn.sock.settimeout(idle)
-            except Exception:                           # noqa: BLE001
-                pass
             return conn, resp, first_chunk
         raise UpstreamError(f"stream 首字节超时/异常：{last_exc}", 504)
 

@@ -1,0 +1,133 @@
+"""真流式 + 心跳 + Responses 流式：网关级端到端测试。
+
+2026-12-06 第二轮优化：
+- chat / Anthropic 直通流式：发头后立刻一个 ``: ping``，首块等待
+  每 ping_interval 发一个保活，慢 prefill（头快、首字慢）不再被砍；
+- Responses ``stream=true``：真流式，首帧一到就发事件，不再整条
+  聚合完才回放；
+- ``_use_keepalive_path``：大 prompt 小 cap 也走保活路。
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from loomy2api.server import Gateway, Handler, Server, _use_keepalive_path
+from tests.support import FakeUpstream, make_config, write_accounts
+
+
+class _Harness:
+    """Fake 上游 + 真网关，cfg 可注入流式时限（心跳间隔调小以便测试）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.upstream = FakeUpstream()
+        base = self.upstream.start()
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg = make_config(self.dir, base,
+                               stream_ping_interval=0.5,
+                               stream_first_chunk_timeout=5,
+                               stream_idle_timeout=30)
+        self.gateway = Gateway(self.cfg)
+        self.gateway.pool.bootstrap()
+        self.gateway.refresh_models()
+        handler = type("Bound", (Handler,), {"gateway": self.gateway})
+        self.httpd = Server(("127.0.0.1", 0), handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.port}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.upstream.stop()
+        self.tmp.cleanup()
+
+
+class ChatStreamHeartbeatTestCase(_Harness, unittest.TestCase):
+    """上游首块拖 2 秒时，客户端在第一个 data 帧之前就收到 : ping。"""
+
+    def test_ping_arrives_before_first_data_chunk(self):
+        self.upstream.stream_delay = 2.0
+        import urllib.request
+        request = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps({
+                "model": "fake-model", "stream": True,
+                "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        body = urllib.request.urlopen(request, timeout=30).read().decode("utf-8")
+        # 保活在第一个 data 帧之前就到了（发头后立刻一个，等待中每 0.5s 一个）
+        self.assertIn(": ping", body)
+        self.assertLess(body.index(": ping"), body.index("data: "))
+        # 思考透传：reasoning_content 原样在流里
+        self.assertIn('"reasoning_content": "think "', body)
+        self.assertIn('"content": "hello"', body)
+        self.assertTrue(body.rstrip().endswith("data: [DONE]"))
+
+
+class ResponsesStreamTestCase(_Harness, unittest.TestCase):
+    """Responses stream=true：首个事件在上游结束前就到达，且含思考增量。"""
+
+    def test_first_event_before_upstream_done(self):
+        self.upstream.stream_delay = 2.0
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", "/v1/responses",
+                     body=json.dumps({"model": "fake-model", "stream": True,
+                                      "input": "hi"}),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        started = time.time()
+        first = resp.read1(4096)
+        elapsed = time.time() - started
+        # response.created 在上游首块（2 秒后）之前就到了：真流式
+        self.assertIn(b"response.created", first)
+        self.assertLess(elapsed, 1.5)
+        rest = resp.read()
+        conn.close()
+        text = (first + rest).decode("utf-8")
+        self.assertIn("response.reasoning_summary_text.delta", text)
+        self.assertIn("response.output_text.delta", text)
+        self.assertIn("response.completed", text)
+        # 思考增量内容确实发出来了（不是只发空壳事件）
+        self.assertIn("think ", text)
+        self.assertIn("hello", text)
+
+
+class KeepalivePathTestCase(unittest.TestCase):
+    """_use_keepalive_path：输出上限大，或输入 prompt 大，任一触发。"""
+
+    def test_large_output_triggers(self):
+        self.assertTrue(_use_keepalive_path(1500, 100, {}))
+        self.assertTrue(_use_keepalive_path(2000, 0, {}))
+
+    def test_large_input_triggers(self):
+        # 大 prompt 小 cap：prefill 约 600 tok/s，30K 约 50s，必超 CF 线
+        self.assertTrue(_use_keepalive_path(0, 30000, {}))
+        self.assertTrue(_use_keepalive_path(100, 50000, {}))
+
+    def test_small_request_stays_short_path(self):
+        self.assertFalse(_use_keepalive_path(0, 100, {}))
+        self.assertFalse(_use_keepalive_path(100, 1000, {}))
+
+    def test_thresholds_configurable(self):
+        cfg = {"keepalive_min_tokens": 100, "keepalive_min_input_tokens": 500}
+        self.assertTrue(_use_keepalive_path(100, 0, cfg))
+        self.assertTrue(_use_keepalive_path(0, 500, cfg))
+        self.assertFalse(_use_keepalive_path(99, 499, cfg))
+
+
+if __name__ == "__main__":
+    unittest.main()
