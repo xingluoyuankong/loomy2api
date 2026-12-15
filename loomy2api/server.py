@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from . import constants as C
 from . import anthropic as anth
+from .httpc import ClientGone
 from .panel import Panel
 from .pool import AccountPool, PoolError
 from .routing import session_key
@@ -140,6 +141,21 @@ def _use_keepalive_path(orig_max: int, est_prompt: int, cfg) -> bool:
     min_tok = int(cfg.get("keepalive_min_tokens") or 1500)
     min_input = int(cfg.get("keepalive_min_input_tokens") or 30000)
     return orig_max >= min_tok or est_prompt >= min_input
+
+
+def _open_budget(est_prompt: int, cfg) -> float:
+    """流式打开（上传 + 等响应头）的预算秒数，按 prompt 大小缩放。
+
+    2026-12-15 实锤：旧版固定 20s 统管上传与等头，大 prompt 上传停顿
+    或上游 prefill 期间迟迟不回头，三个账号轮流在 20s 被砍、502 收场
+    ——72 小时 stream 44 次尝试 0 成功，非流式（3600s 时限）却能通。
+    上游回头慢是 prefill，不是连接已死：预算 = 基础 20s + 每 300
+    估算 token 加 1s，封顶 stream_open_max_seconds（默认 180s）。
+    小 prompt 仍是 20s 快失败、快换号，行为不变。
+    """
+    base = float(cfg.get("stream_first_chunk_timeout") or 20)
+    cap = float(cfg.get("stream_open_max_seconds") or 180)
+    return min(cap, base + max(0, int(est_prompt)) / 300.0)
 
 
 def _compress_messages(messages, tools, context_length, max_output, threshold=0.85, target=0.70):
@@ -1211,6 +1227,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/panel/accounts/update": panel.update_account,
             "/api/panel/accounts/remove": panel.remove_account,
             "/api/panel/accounts/renew": panel.renew_account,
+            "/api/panel/accounts/test": panel.test_account,
             "/api/panel/accounts/identity": panel.identity,
             "/api/panel/accounts/proxy": panel.set_proxy,
             "/api/panel/refresh": lambda _p: panel.refresh(_p),
@@ -1406,21 +1423,24 @@ class Handler(BaseHTTPRequestHandler):
             conn = resp = None
             first_chunk = b""
             idle = float(gw.cfg.get("stream_idle_timeout") or 120)
-            first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+            open_budget = _open_budget(
+                _estimate_tokens(sreq.get("messages") or [],
+                                 sreq.get("tools")), gw.cfg)
             try:
-                # 两段式打开（与直通流式路同款）：只等响应头（20s），头不到
-                # = 连接已死，换账号；首块耐心等满 idle——这条路是长任务
-                # 聚合，外层 keepalive 线程在给客户端喂空白块，慢 prefill
-                # 合法，不能用 20s 首块探测砍掉（2026-12-06 15:48 实测：
-                # 32K prompt 首字超 30s）。
+                # 两段式打开（与直通流式路同款）：等头预算按 prompt 缩放
+                # （_open_budget，2026-12-15 实锤固定 20s 把大 prompt 全
+                # 砍成 504）；首块耐心等满 idle——外层 keepalive 线程在
+                # 给客户端喂空白块，慢 prefill 合法。
                 conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", sreq, extra,
                     proxy=acc.proxy or None,
-                    timeout=idle, first_timeout=first_timeout)
+                    timeout=idle, first_timeout=open_budget,
+                    write_timeout=min(open_budget, 60.0))
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[call] {acc.name} {model} 长任务流式连接异常：{exc} → 换账号重试")
-                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model,
+                                       network=True)
                 last = (504, str(exc).encode("utf-8"))
                 continue
             if resp.status != 200:
@@ -1711,7 +1731,9 @@ class Handler(BaseHTTPRequestHandler):
         started = time.time()
         first_chunk_at = None
         idle = float(gw.cfg.get("stream_idle_timeout") or 120)
-        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+        open_budget = _open_budget(
+            _estimate_tokens(chat_req.get("messages") or [],
+                             chat_req.get("tools")), gw.cfg)
         ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
@@ -1724,14 +1746,16 @@ class Handler(BaseHTTPRequestHandler):
                 conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", sreq, None,
                     proxy=acc.proxy or None,
-                    timeout=idle, first_timeout=first_timeout)
+                    timeout=idle, first_timeout=open_budget,
+                    write_timeout=min(open_budget, 60.0))
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[responses] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
                 gw.usage.record(account=acc.name, model=model, status=504,
                                 kind="responses", error=str(exc), stream=True,
                                 proxy=acc.proxy)
-                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model,
+                                       network=True)
                 conn = resp = None
                 continue
             if resp.status == 200:
@@ -2108,7 +2132,7 @@ class Handler(BaseHTTPRequestHandler):
             except (TimeoutError, ConnectionError, OSError) as exc:
                 gw.log(f"[call] {acc.name} {model} 上游超时/连接异常：{exc} → 换账号重试")
                 gw.pool.report_failure(acc, 504, f"上游超时/连接异常 {exc}",
-                                       model=model)
+                                       model=model, network=True)
                 last = (504, json.dumps({"error": {
                     "message": f"上游超时/连接异常: {exc}",
                     "type": "upstream_error", "code": 504}},
@@ -2363,8 +2387,64 @@ class Handler(BaseHTTPRequestHandler):
         stop_429 = False
         last_429_data = None
         idle = float(gw.cfg.get("stream_idle_timeout") or 120)
-        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
         ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
+        est_prompt = _estimate_tokens(req.get("messages") or [],
+                                      req.get("tools"))
+        open_budget = _open_budget(est_prompt, gw.cfg)
+        # 大 prompt 先发头保活：等头预算按 prompt 缩放后可达分钟级，
+        # 下游（Cloudflare ~60-100s、qoder ~60s）等不起静默。先发
+        # 200 头 + : ping，账号尝试在心跳后面继续，全失败发错误收尾
+        # 帧。代价：这类请求 HTTP 状态码恒为 200，上游错误只在帧里
+        # （与非流式长任务保活路同款代价）。小 prompt 不走这里，
+        # 失败仍如实回 429/502 状态码。
+        early = est_prompt >= int(
+            gw.cfg.get("stream_early_flush_min_tokens") or 12000)
+        headers_sent = False
+
+        def _send_headers() -> bool:
+            nonlocal headers_sent
+            if headers_sent:
+                return True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+            headers_sent = True
+            return True
+
+        def _heartbeat() -> bool:
+            try:
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        def _send_tail(message: str, code: int = 504) -> None:
+            """上游断流/全失败时给客户端发收尾帧，别让 SSE 挂在半路。"""
+            try:
+                tail = json.dumps({"error": {
+                    "message": message, "type": "upstream_error",
+                    "code": code}}, ensure_ascii=False).encode("utf-8")
+                self.wfile.write(b"data: " + tail + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass                                    # 客户端已走，无所谓
+
+        if early and not _send_headers():
+            gw.log(f"[call] {model} client disconnected before upstream")
+            return
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
@@ -2374,23 +2454,29 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                # 两段式打开：只等响应头（first_timeout，默认 20s）。头不到
-                # = 连接已死，换账号；头到了说明请求已被接受，首块等待
-                # 由下面发头后的心跳循环接管——慢 prefill 是合法的，不能
-                # 在这里用短时限砍掉（2026-12-06 15:48 实测：6K prompt
-                # 首字约 10s，32K prompt 首字超 30s，旧的 20s 首块探测
-                # 把慢调用全砍成了 502）。
+                # 两段式打开：等响应头的预算按 prompt 缩放（_open_budget）。
+                # 旧版固定 20s 统管上传+等头，2026-12-15 实锤把大 prompt
+                # 全砍成 504（72h stream 44 次尝试 0 成功）。头到了说明
+                # 请求已被接受，首块等待由发头后的心跳循环接管。
                 conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", req, extra,
                     proxy=acc.proxy or None,
-                    timeout=idle, first_timeout=first_timeout)
+                    timeout=idle, first_timeout=open_budget,
+                    write_timeout=min(open_budget, 60.0),
+                    heartbeat=_heartbeat if early else None,
+                    ping_interval=ping_interval)
+            except ClientGone:
+                gw.pool.release(acc)
+                gw.log(f"[call] {acc.name} {model} client disconnected")
+                return
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[call] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
                 gw.usage.record(account=acc.name, model=model, status=504,
                                 kind="chat", error=str(exc),
                                 stream=True, proxy=acc.proxy)
-                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model,
+                                       network=True)
                 conn = resp = None
                 continue
             if resp.status == 200:
@@ -2419,18 +2505,29 @@ class Handler(BaseHTTPRequestHandler):
                 break
 
         if last_429_data is not None:
+            if early:
+                _send_tail("上游限流 / upstream rate limited (429): "
+                           + last_429_data[:300].decode("utf-8", "replace"),
+                           429)
+                return
             try:
                 return self._json(429, json.loads(last_429_data.decode("utf-8")))
             except Exception:                           # noqa: BLE001
                 return self._error(429, last_429_data[:500].decode("utf-8", "replace"),
                                    "upstream_error")
         if resp is None:
+            if early:
+                _send_tail("所有账号都失败了 / all accounts failed", 502)
+                return
             return self._error(502, "所有账号都失败了 / all accounts failed",
                                "upstream_error")
         if resp.status != 200:
             data = resp.read()
             conn.close()
             gw.pool.release(acc)
+            if early:
+                _send_tail(data[:500].decode("utf-8", "replace"), resp.status)
+                return
             try:
                 return self._json(resp.status, json.loads(data.decode("utf-8")))
             except Exception:                           # noqa: BLE001
@@ -2438,20 +2535,10 @@ class Handler(BaseHTTPRequestHandler):
                                    "upstream_error")
 
         started = probe_started
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.close_connection = True
-        # 发头后立刻一个 : ping：客户端马上看到字节，不再干等；首块
-        # 没来之前每 15s 再发，Cloudflare / qoder 不会因静默掐断。
-        try:
-            self.wfile.write(b": ping\n\n")
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        # 发头后立刻一个 : ping（_send_headers 内）：客户端马上看到
+        # 字节，不再干等；首块没来之前每 15s 再发，Cloudflare /
+        # qoder 不会因静默掐断。大 prompt 已在尝试前发过，这里跳过。
+        if not _send_headers():
             gw.log(f"[call] {acc.name} {model} client disconnected")
             gw.pool.release(acc)
             try:
@@ -2489,18 +2576,6 @@ class Handler(BaseHTTPRequestHandler):
                     return False
                 sse_usage(line.strip(), usage)
             return True
-
-        def _send_tail(message: str) -> None:
-            """上游断流/空流时给客户端发收尾帧，别让 SSE 挂在半路。"""
-            try:
-                tail = json.dumps({"error": {
-                    "message": message, "type": "upstream_error",
-                    "code": 504}}, ensure_ascii=False).encode("utf-8")
-                self.wfile.write(b"data: " + tail + b"\n\n")
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass                                    # 客户端已走，无所谓
 
         # 首块：心跳等满 idle 预算——上游已接单，慢 prefill 合法，耐心等；
         # 预算耗尽或上游秒关空流时发收尾帧，不让客户端挂着。
@@ -2724,7 +2799,9 @@ class Handler(BaseHTTPRequestHandler):
         acc = None
         first_chunk_at: Optional[float] = None
         idle = float(gw.cfg.get("stream_idle_timeout") or 120)
-        first_timeout = float(gw.cfg.get("stream_first_chunk_timeout") or 20)
+        open_budget = _open_budget(
+            _estimate_tokens(payload.get("messages") or [],
+                             payload.get("tools")), gw.cfg)
         ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
         started = time.time()
 
@@ -2737,19 +2814,21 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             try:
-                # 两段式打开（与 _chat_stream 同款）：只等响应头，头不到
-                # = 连接已死，换账号；首块由下面发头后的心跳循环等。
+                # 两段式打开（与 _chat_stream 同款）：等头预算按 prompt
+                # 缩放；首块由下面发头后的心跳循环等。
                 conn, resp = gw.models_client.stream_open(
                     acc.session, "chat/completions", payload,
                     proxy=acc.proxy or None,
-                    timeout=idle, first_timeout=first_timeout)
+                    timeout=idle, first_timeout=open_budget,
+                    write_timeout=min(open_budget, 60.0))
             except Exception as exc:                    # noqa: BLE001
                 gw.pool.release(acc)
                 gw.log(f"[messages] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
                 gw.usage.record(account=acc.name, model=model, status=504,
                                 kind="messages", error=str(exc), stream=True,
                                 proxy=acc.proxy)
-                gw.pool.report_failure(acc, 504, str(exc), model=model)
+                gw.pool.report_failure(acc, 504, str(exc), model=model,
+                                       network=True)
                 conn = resp = None
                 continue
             if resp.status == 200:

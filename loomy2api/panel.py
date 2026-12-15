@@ -14,6 +14,7 @@ Endpoints
 ``POST /api/panel/accounts/update``   patch loginid / password / enabled
 ``POST /api/panel/accounts/remove``   delete an account
 ``POST /api/panel/accounts/renew``    force re-login + quota refresh
+``POST /api/panel/accounts/test``     single-account live chat test
 ``POST /api/panel/accounts/identity`` inspect / regenerate the account identity
 ``GET  /api/panel/logs``              tail of the gateway log
 ``GET  /api/panel/usage``             请求级用量（五档时间窗口聚合 + 最近流水）
@@ -325,6 +326,67 @@ class Panel:
             result["ok"] = False
             result["error"] = str(exc)
         self.pool.save(force=True)
+        result["state"] = self.state()
+        return result
+
+    def test_account(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """单账号实测：用该账号的 session 真打一次小聊天，报耗时与回复。
+
+        只测这一个号（不走选号、不换号），结果就是这个号此刻的真实状态：
+        session 死活、出口通不通、上游认不认。429/5xx/超时不罚账号（那是
+        上游或链路的问题）；401/403 是 session 已死的实锤，按 report_failure
+        清掉，等续期重登——面板上能立刻看到状态变化。
+        """
+        name = str(payload.get("name") or "").strip()
+        acc = self.pool.get(name)
+        if acc is None:
+            raise PoolError(f"没有名为 {name} 的账号 / no such account: {name}")
+        model = (str(payload.get("model") or "").strip()
+                 or str(self.gw.cfg.get("default_model") or C.DEFAULT_MODEL))
+        result: Dict[str, Any] = {"ok": False, "name": name, "model": model}
+        if not acc.session:
+            result["error"] = "无 session，需重新登录（点续期或短信登录）"
+            result["state"] = self.state()
+            return result
+        body = {"model": model, "stream": False, "max_tokens": 512,
+                "messages": [{"role": "user",
+                              "content": "1+1等于几？只回答数字"}]}
+        timeout = float(self.gw.cfg.get("panel_test_timeout_seconds") or 120)
+        started = time.time()
+        status = 0
+        usage: Dict[str, Any] = {}
+        try:
+            status, _headers, raw = self.gw.models_client.call(
+                acc.session, "chat/completions", body,
+                proxy=acc.proxy or None, timeout=timeout)
+            data = json.loads(raw.decode("utf-8", "replace"))
+            if status == 200:
+                msg = ((data.get("choices") or [{}])[0].get("message") or {})
+                reply = str(msg.get("content") or "").strip()
+                usage = data.get("usage") or {}
+                result.update(ok=True, reply=reply[:80],
+                              served_model=data.get("model") or model,
+                              points=usage.get("points_consumed"))
+            else:
+                err = data.get("error") or {}
+                result["error"] = (f"HTTP {status}："
+                                   f"{err.get('message') or raw[:160].decode('utf-8', 'replace')}")
+        except Exception as exc:                        # noqa: BLE001
+            result["error"] = f"{type(exc).__name__}: {exc}"
+        latency = time.time() - started
+        result["status"] = status
+        result["latency"] = round(latency, 1)
+        self.gw.usage.record(account=name, model=model, status=status,
+                             usage=usage or None, latency=latency,
+                             kind="panel_test",
+                             error="" if result["ok"] else result.get("error", ""),
+                             proxy=acc.proxy)
+        self.log(f"[panel] 测试 {name} {model} "
+                 f"{'ok' if result['ok'] else '失败'} {latency:.1f}s"
+                 + ("" if result["ok"] else f"：{result.get('error', '')[:160]}"))
+        if status in (401, 403):
+            self.pool.report_failure(acc, status, result.get("error", ""),
+                                     model=model)
         result["state"] = self.state()
         return result
 

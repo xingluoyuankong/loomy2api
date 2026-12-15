@@ -177,6 +177,29 @@ class PoolTest(unittest.TestCase):
                               timeout=120, first_timeout=0.5)
         self.assertLess(time.time() - started, 1.5)
 
+    def test_open_stream_heartbeat_pings_during_header_wait(self):
+        # /slow 3 秒才回响应头：heartbeat 模式下等头期间每 0.5s 回调
+        # 一次（调用方借此给下游发保活），头到后正常返回。
+        slow = self.url.replace("/stream", "/slow")
+        pings = []
+        conn, resp = httpc.open_stream(
+            slow, method="POST", body=b"{}", timeout=120, first_timeout=10,
+            heartbeat=lambda: pings.append(time.time()) or True,
+            ping_interval=0.5)
+        self.assertEqual(resp.status, 200)
+        self.assertGreaterEqual(len(pings), 3)
+        resp.read()
+        conn.close()
+
+    def test_open_stream_heartbeat_client_gone_aborts(self):
+        slow = self.url.replace("/stream", "/slow")
+        started = time.time()
+        with self.assertRaises(httpc.ClientGone):
+            httpc.open_stream(slow, method="POST", body=b"{}", timeout=120,
+                              first_timeout=30, heartbeat=lambda: False,
+                              ping_interval=0.3)
+        self.assertLess(time.time() - started, 2.0)
+
     def test_stream_probed_returns_first_chunk_and_restores_timeout(self):
         gw = ModelGateway({"upstream": f"http://127.0.0.1:{self.port}",
                            "stream_idle_timeout": 120,

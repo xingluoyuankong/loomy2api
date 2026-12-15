@@ -192,6 +192,29 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
             self.post("/api/panel/accounts/renew", {"name": "nope"})
         self.assertEqual(ctx.exception.code, 400)
 
+    def test_account_live_test_reports_reply_and_latency(self):
+        _s, payload = self.post("/api/panel/accounts/test", {"name": "a"})
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["name"], "a")
+        self.assertIn("latency", payload)
+        self.assertTrue(payload["reply"])
+        # 测的是这个号自己的 session，且记了一条 panel_test 用量
+        self.assertTrue(any(c.get("token") == "s1"
+                            for c in self.upstream.calls))
+        kinds = [e["kind"] for e in self.gateway.usage.recent(limit=5)]
+        self.assertIn("panel_test", kinds)
+
+    def test_account_live_test_unknown_account_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/panel/accounts/test", {"name": "nope"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_account_live_test_without_session_says_relogin(self):
+        self.gateway.pool.get("a").session = ""
+        _s, payload = self.post("/api/panel/accounts/test", {"name": "a"})
+        self.assertFalse(payload["ok"])
+        self.assertIn("session", payload["error"])
+
     def test_rebind_identity_rotates_campus_device_id(self):
         """rebind 轮换的是 campus_device_id（设备区分位）；devid 恒为客户端常量。"""
         acc = self.gateway.pool.get("a")

@@ -17,7 +17,8 @@ import time
 import unittest
 from pathlib import Path
 
-from loomy2api.server import Gateway, Handler, Server, _use_keepalive_path
+from loomy2api.server import (Gateway, Handler, Server, _open_budget,
+                              _use_keepalive_path)
 from tests.support import FakeUpstream, make_config, write_accounts
 
 
@@ -127,6 +128,52 @@ class KeepalivePathTestCase(unittest.TestCase):
         self.assertTrue(_use_keepalive_path(100, 0, cfg))
         self.assertTrue(_use_keepalive_path(0, 500, cfg))
         self.assertFalse(_use_keepalive_path(99, 499, cfg))
+
+
+class OpenBudgetTestCase(unittest.TestCase):
+    """_open_budget：等头预算按 prompt 缩放，小 prompt 仍快失败。"""
+
+    def test_small_prompt_base_budget(self):
+        self.assertEqual(_open_budget(0, {}), 20.0)
+        self.assertAlmostEqual(_open_budget(3000, {}), 30.0)
+
+    def test_large_prompt_scales_and_caps(self):
+        self.assertAlmostEqual(_open_budget(30000, {}), 120.0)
+        self.assertEqual(_open_budget(1000000, {}), 180.0)
+
+    def test_configurable(self):
+        cfg = {"stream_first_chunk_timeout": 10,
+               "stream_open_max_seconds": 60}
+        self.assertEqual(_open_budget(0, cfg), 10.0)
+        self.assertEqual(_open_budget(1000000, cfg), 60.0)
+
+
+class EarlyFlushTestCase(_Harness, unittest.TestCase):
+    """大 prompt + 上游迟迟不回头：客户端先收到头 + : ping 保活，
+    不再静默等到被砍（2026-12-15 stream 全灭形态）。"""
+
+    def test_ping_before_upstream_headers_for_large_prompt(self):
+        self.upstream.header_delay = 2.0
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        started = time.time()
+        conn.request("POST", "/v1/chat/completions",
+                     body=json.dumps({
+                         "model": "fake-model", "stream": True,
+                         "messages": [{"role": "user",
+                                       "content": "测" * 20000}]}),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        first = resp.read1(4096)
+        elapsed = time.time() - started
+        # 上游头 2 秒后才到，客户端 1.5 秒内已收到保活字节
+        self.assertIn(b": ping", first)
+        self.assertLess(elapsed, 1.5)
+        rest = resp.read()
+        conn.close()
+        text = (first + rest).decode("utf-8")
+        self.assertIn('"content": "hello"', text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
 
 
 if __name__ == "__main__":

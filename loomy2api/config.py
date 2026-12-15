@@ -53,6 +53,17 @@ DEFAULTS: Dict[str, Any] = {
     # 非流式请求 max_tokens ≥ 此值 → 启用 chunked 保活（每 15s 写一个
     # JSON 合法前导空白），绕开 Cloudflare 免费版 60~100s 的 504。
     "keepalive_min_tokens": 1500,
+    # 流式打开（上传+等响应头）预算：基础值 + 按 prompt 缩放，封顶
+    # stream_open_max_seconds。2026-12-15 实锤固定 20s 把大 prompt
+    # stream 全砍成 504（72h 44 次尝试 0 成功）。
+    "stream_first_chunk_timeout": 20,
+    "stream_open_max_seconds": 180,
+    "stream_idle_timeout": 120,     # 首块/流中无数据判死
+    "stream_ping_interval": 15,     # 下游保活 ping 间隔
+    # 估算 prompt 达到此值，chat 流式先发头保活再尝试上游（状态码
+    # 恒 200、错误进收尾帧）；小 prompt 如实回状态码。
+    "stream_early_flush_min_tokens": 12000,
+    "panel_test_timeout_seconds": 120,  # 面板单账号实测超时
     # Auto context compression (simple, deterministic, no LLM call):
     # estimated prompt + reserved output >= threshold * context_length
     # drops oldest whole blocks until under target * context_length.

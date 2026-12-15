@@ -18,7 +18,12 @@ import threading
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-__all__ = ["request", "open_stream", "release_stream", "HttpResult"]
+__all__ = ["request", "open_stream", "release_stream", "HttpResult",
+           "ClientGone"]
+
+
+class ClientGone(Exception):
+    """heartbeat 回调报告下游客户端已断开：放弃本次打开，不再重试。"""
 
 _SSL_CTX = None
 _SSL_LOCK = threading.Lock()
@@ -197,7 +202,9 @@ def request(url: str, *, method: str = "GET", headers: Optional[dict] = None,
 def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = None,
                 body: Optional[bytes] = None, timeout: float = 120,
                 first_timeout: Optional[float] = None, proxy: str = "",
-                force_fresh: bool = False):
+                force_fresh: bool = False, heartbeat=None,
+                ping_interval: float = 15.0,
+                write_timeout: Optional[float] = None):
     """Open a connection without consuming the body → ``(conn, response)``.
 
     Reuses a pooled keep-alive connection when one is available (no proxy),
@@ -206,50 +213,112 @@ def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = Non
     and must finish them with :func:`release_stream` — clean EOF pools the
     connection again, anything else closes it.
 
-    ``first_timeout`` 是首字节探测的时限：第一次尝试（无论池化还是新建）
-    用这个 socket 超时等响应头；返回时 socket 仍保持这个时限，调用方读
-    到首块后再把超时恢复成 ``timeout``（稳态读用长时限）。默认等于
-    ``timeout``（不探测）。``force_fresh`` 跳过连接池直接新建连接——首块
-    探测超时后，同一账号用新连接再试一次时用。
+    三段时限分开算（2026-12-15 实锤：旧版一段 20s 统管连接+上传+等头，
+    大 prompt 上传停顿或上游迟迟不回头就全砍成 504，72 小时 stream
+    44 次尝试 0 成功、非流式却能通）：
+
+    - 连接/握手：``min(first_timeout, 30s)``，失败自动换一条新连接重试
+      一次（握手超时是链路抖动，与账号无关）；
+    - 上传请求体：``write_timeout``（默认等于 ``first_timeout``）的
+      per-send 停顿上限；
+    - 等响应头：``first_timeout`` 总预算。``heartbeat`` 不为空时用
+      select 等待、每 ``ping_interval`` 秒回调一次（调用方借此向已发头
+      的下游客户端发保活字节）；回调返回 False 抛 :class:`ClientGone`。
+      池化连接的等头预算封顶 45s——死连接要尽快发现并换新连接重试，
+      不能陪它等满大 prompt 的长预算。
 
     返回的连接上挂 ``_loomy_pooled``（这次是否用了池化连接），供调用方
-    在日志和重试决策里用。
+    在日志和重试决策里用。返回时 socket 超时停在等头预算的剩余值，
+    调用方读首块前应改成稳态时限（``timeout``）。
     """
     key = _pool_key(url, proxy) if not proxy else None
-    open_timeout = float(first_timeout) if first_timeout is not None else float(timeout)
+    header_budget = (float(first_timeout) if first_timeout is not None
+                     else float(timeout))
+    write_budget = (float(write_timeout) if write_timeout is not None
+                    else header_budget)
+    connect_budget = min(header_budget, 30.0)
+    path = _path_with_query(url)
+
+    def fresh_conn():
+        last: Optional[Exception] = None
+        for _ in range(2):
+            conn = _connect(url, connect_budget, proxy)
+            try:
+                conn.connect()
+                return conn
+            except Exception as exc:                    # noqa: BLE001
+                last = exc
+                try:
+                    conn.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+        raise last  # type: ignore[misc]
+
+    def attempt(conn, pooled: bool):
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(write_budget)
+            except Exception:                           # noqa: BLE001
+                pass
+        conn.request(method, path, body=body, headers=headers or {})
+        budget = min(header_budget, 45.0) if pooled else header_budget
+        if heartbeat is not None and sock is not None:
+            deadline = time.monotonic() + budget
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"上游响应头 {budget:.0f}s 未到 / header wait timed out")
+                r, _, _ = select.select([sock], [], [],
+                                        min(float(ping_interval), remaining))
+                if r:
+                    break
+                if heartbeat() is False:
+                    raise ClientGone("client disconnected during header wait")
+            try:
+                sock.settimeout(max(1.0, deadline - time.monotonic()))
+            except Exception:                           # noqa: BLE001
+                pass
+        elif sock is not None:
+            try:
+                sock.settimeout(budget)
+            except Exception:                           # noqa: BLE001
+                pass
+        return conn.getresponse()
+
     conn = None
+    pooled = False
     if key and not force_fresh:
-        conn = _checkout(key, open_timeout)
-    pooled = conn is not None
+        conn = _checkout(key, write_budget)
+        pooled = conn is not None
     if conn is None:
-        conn = _connect(url, open_timeout, proxy)
+        conn = fresh_conn()
     try:
-        conn.request(method, _path_with_query(url), body=body,
-                     headers=headers or {})
-        resp = conn.getresponse()
+        resp = attempt(conn, pooled)
+    except ClientGone:
+        try:
+            conn.close()
+        except Exception:                               # noqa: BLE001
+            pass
+        raise
     except Exception:
         try:
             conn.close()
-        except Exception:
+        except Exception:                               # noqa: BLE001
             pass
-        if pooled:
-            # 池子里捞出来的死连接：换一条新的再试一次（与 request 同款；
-            # _sock_dead 探针已拦住大多数，漏网的在这里兜底）。新连接的
-            # 响应头也按首字节时限等——上游真慢时由调用方换账号，不在这里
-            # 把单次尝试拖到 120s。
-            conn = _connect(url, open_timeout, proxy)
-            conn.request(method, _path_with_query(url), body=body,
-                         headers=headers or {})
-            resp = conn.getresponse()
-            pooled = False
-        else:
+        if not pooled:
             raise
+        # 池子里捞出来的死连接：换一条新的再试一次（与 request 同款；
+        # _sock_dead 探针已拦住大多数，漏网的在这里兜底）。
+        conn = fresh_conn()
+        pooled = False
+        resp = attempt(conn, False)
     try:
         conn._loomy_pooled = pooled
-    except Exception:
+    except Exception:                                   # noqa: BLE001
         pass
     return conn, resp
-
 
 def release_stream(conn, url: str, proxy: str, clean: bool,
                    resp_headers: Optional[Dict[str, str]] = None) -> None:

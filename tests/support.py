@@ -119,6 +119,9 @@ class FakeUpstream:
         #: 首块延迟（秒）：发完响应头后、发第一块 SSE 前先睡这么久，
         #: 模拟上游慢 prefill（头快、首字慢），供真流式心跳测试用。
         self.stream_delay = 0.0
+        #: 响应头延迟（秒）：发响应头之前先睡，模拟大 prompt 上游
+        #: prefill 期间迟迟不回头（2026-12-15 stream 全灭的形态）。
+        self.header_delay = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port = 0
@@ -229,6 +232,8 @@ class FakeUpstream:
                 return fake._reject(self, 404, "not found")
 
             def _stream(self, model: str) -> None:
+                if fake.header_delay:
+                    time.sleep(fake.header_delay)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")

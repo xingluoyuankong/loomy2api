@@ -355,6 +355,7 @@ function renderState(state) {
       + '<td class="mono" title="' + esc(id.campus_device_id || '') + '">' + esc(id.devid || '—') + '</td>'
       + '<td>' + inviteCell + '</td>'
       + '<td><div class="row" style="gap:6px">'
+      + '<button onclick="doTest(\'' + esc(a.name) + '\', this)">测试</button>'
       + '<button onclick="act(\'renew\',\'' + esc(a.name) + '\')">续期</button>'
       + bindBtn
       + '<button onclick="act(\'identity\',\'' + esc(a.name) + '\')">换标识</button>'
@@ -386,6 +387,59 @@ async function act(kind, name, value) {
     else toast(name + ' 操作完成', 'ok');
     if (res.state) renderState(res.state); else loadState();
   } catch (e) { toast(name + ' 操作失败：' + e.message, 'err'); }
+}
+
+/** 单账号实测：真打一次小聊天，报耗时/回复/失败原因（不换号）。 */
+async function runTest(name) {
+  return api('/api/panel/accounts/test', {
+    method: 'POST', body: JSON.stringify({ name }) });
+}
+
+function testToast(name, res) {
+  if (res.ok) {
+    toast(name + ' 测试通过 · ' + (res.served_model || res.model) + ' · '
+      + res.latency + 's · 回复「' + (res.reply || '（空）') + '」', 'ok');
+  } else {
+    toast(name + ' 测试失败（' + res.latency + 's）：' + (res.error || '未知错误'), 'err');
+  }
+}
+
+async function doTest(name, btn) {
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+  try {
+    const res = await runTest(name);
+    testToast(name, res);
+    if (res.state) renderState(res.state);
+  } catch (e) {
+    toast(name + ' 测试请求失败：' + e.message, 'err');
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+  }
+}
+
+async function testAllAccounts(btn) {
+  const names = ((LAST_STATE && LAST_STATE.accounts) || []).map((a) => a.name);
+  if (!names.length) { toast('账号池是空的，没得测', 'err'); return; }
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+  let passed = 0;
+  try {
+    for (const name of names) {
+      try {
+        const res = await runTest(name);
+        if (res.ok) passed += 1;
+        testToast(name, res);
+      } catch (e) {
+        toast(name + ' 测试请求失败：' + e.message, 'err');
+      }
+    }
+    toast('全部测完：' + passed + '/' + names.length + ' 通过',
+      passed === names.length ? 'ok' : 'err');
+    loadState();
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+  }
 }
 
 /* ------------------------------------------- 添加账号向导 */

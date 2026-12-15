@@ -718,7 +718,8 @@ class AccountPool:
     ACCOUNT_FAULT = (401, 403, 402, 429)
 
     def report_failure(self, acc: Account, status: int, reason: str = "",
-                       model: str = "", reset_at: Optional[float] = None) -> None:
+                       model: str = "", reset_at: Optional[float] = None,
+                       network: bool = False) -> None:
         """按错误类别分级处置账号（借鉴 workbuddy2api-panel 的错误分类）。
 
         | 状态 | 处置 |
@@ -801,6 +802,15 @@ class AccountPool:
             self.log(f"账号 {acc.name} HTTP {status} → 请求不合法，不冷却账号"
                      f"（{acc.last_error[:120]}）")
         elif status >= 500:
+            if network:
+                # 连接层失败（握手/上传/等头超时、重置）：上游根本没回话，
+                # 是链路或上游入口的问题，不是账号的问题。2026-12-15 实锤：
+                # 一次链路抖动三个账号各记一次熔断计数，反复几次全池熔断、
+                # 「没有健康账号」，把链路问题放大成全池瘫痪。不计熔断。
+                self.log(f"账号 {acc.name} 链路异常（{acc.last_error[:100]}）"
+                         f"→ 不计熔断、不冷却")
+                self.save()
+                return
             # 上游挂了，不是账号的错 —— 只累计熔断器，不做冷却
             threshold = int(self.cfg.get("breaker_threshold") or 5)
             if acc.note_error(threshold,

@@ -146,6 +146,18 @@ class TestGradedCooldown(CooldownTestCase):
         self.pool.report_failure(acc, 503, "boom")
         self.assertTrue(acc.in_breaker)
 
+    def test_network_failures_do_not_trip_breaker(self):
+        # 链路异常（握手/上传/等头超时）不是账号的错：2026-12-15
+        # 一次链路抖动三账号各记熔断、反复几次全池熔断。不计熔断。
+        acc = self._acc()
+        self.cfg["breaker_threshold"] = 3
+        for _ in range(5):
+            self.pool.report_failure(acc, 504, "The write operation timed out",
+                                     network=True)
+        self.assertFalse(acc.in_breaker)
+        self.assertEqual(acc.breaker_fails, 0)
+        self.assertFalse(acc.in_cooldown)
+
     def test_success_clears_soft_cooldown_and_breaker(self):
         acc = self._acc()
         self.pool.report_failure(acc, 429, "rl")

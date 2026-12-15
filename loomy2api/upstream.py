@@ -326,7 +326,9 @@ class ModelGateway:
                proxy: Optional[str] = None,
                timeout: Optional[float] = None,
                first_timeout: Optional[float] = None,
-               force_fresh: bool = False):
+               force_fresh: bool = False, heartbeat=None,
+               ping_interval: float = 15.0,
+               write_timeout: Optional[float] = None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return open_stream(
             self._url(suffix), method="POST",
@@ -337,11 +339,12 @@ class ModelGateway:
             # 长任务不受影响。之前默认 3600s。
             timeout=float(timeout if timeout is not None
                           else (self.cfg.get("stream_idle_timeout") or 120)),
-            # 首字节探测时限：第一次尝试用这个超时等响应头，返回时 socket
-            # 仍保持这个时限，调用方读到首块后恢复成上面的稳态时限。
-            # 不传时等于 timeout（不探测，旧行为）。
+            # 等响应头的总预算（调用方按 prompt 大小缩放，见 server
+            # _open_budget）；heartbeat 不为空时等头期间回调保活。
             first_timeout=first_timeout,
             force_fresh=force_fresh,
+            heartbeat=heartbeat, ping_interval=ping_interval,
+            write_timeout=write_timeout,
             proxy=self._proxy(proxy))
 
     @staticmethod
@@ -379,16 +382,20 @@ class ModelGateway:
                     extra_headers: Optional[Dict[str, str]] = None,
                     proxy: Optional[str] = None,
                     timeout: Optional[float] = None,
-                    first_timeout: Optional[float] = None):
+                    first_timeout: Optional[float] = None, heartbeat=None,
+                    ping_interval: float = 15.0,
+                    write_timeout: Optional[float] = None):
         """只打开流、等响应头，不读首块——供直通式流式路用。
 
-        响应头短时限内不到 = 连接已死（池化连接被中间设备悄悄丢弃），
-        调用方换账号；200 一到，首块等待由调用方接管（发头 + 心跳），
-        不在这里用短时限砍掉慢 prefill。
+        等头预算由调用方按 prompt 大小缩放（大 prompt 上游回头慢是
+        prefill，不是连接已死）；200 一到，首块等待由调用方接管
+        （发头 + 心跳），不在这里砍掉慢 prefill。
         """
         return self.stream(
             session, suffix, payload, extra_headers,
-            proxy=proxy, timeout=timeout, first_timeout=first_timeout)
+            proxy=proxy, timeout=timeout, first_timeout=first_timeout,
+            heartbeat=heartbeat, ping_interval=ping_interval,
+            write_timeout=write_timeout)
 
     def stream_probed(self, session: str, suffix: str, payload: Dict[str, Any],
                       extra_headers: Optional[Dict[str, str]] = None,
