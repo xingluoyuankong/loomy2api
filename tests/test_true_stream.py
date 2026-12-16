@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from loomy2api.server import (Gateway, Handler, Server, _open_budget,
                               _use_keepalive_path)
@@ -83,6 +84,7 @@ class ResponsesStreamTestCase(_Harness, unittest.TestCase):
 
     def test_first_event_before_upstream_done(self):
         self.upstream.stream_delay = 2.0
+        self.upstream.stream_tool_calls = True
         # Include a tool call so the finalize path's function-call events are
         # covered too; Codex also expects their data.type to match event.name.
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -129,9 +131,131 @@ class ResponsesStreamTestCase(_Harness, unittest.TestCase):
         self.assertIsInstance(usage["total_tokens"], int)
         self.assertIsInstance(usage["input_tokens_details"]["cached_tokens"], int)
         self.assertIsInstance(usage["output_tokens_details"]["reasoning_tokens"], int)
+        event_names = [name for name, _ in events]
+        self.assertIn("response.function_call_arguments.delta", event_names)
+        self.assertIn("response.function_call_arguments.done", event_names)
+        function_done = [payload for name, payload in events
+                         if name == "response.output_item.done"
+                         and payload["item"].get("type") == "function_call"]
+        self.assertTrue(function_done)
         # 思考增量内容确实发出来了（不是只发空壳事件）
         self.assertIn("think ", text)
         self.assertIn("hello", text)
+
+
+class ResponsesStreamAccountingTestCase(unittest.TestCase):
+    """Completed 帧写失败时，仍记录上游已经发生的消耗。"""
+
+    def test_completed_write_failure_keeps_upstream_accounting(self):
+        attempts = {"completed": 0}
+
+        class FailCompletedWriter:
+            def __init__(self):
+                self.data = bytearray()
+
+            def write(self, data):
+                if b"event: response.completed\n" in data:
+                    attempts["completed"] += 1
+                    raise BrokenPipeError
+                self.data.extend(data)
+
+            def flush(self):
+                pass
+
+        class FakePool:
+            def __init__(self):
+                self.successes = []
+
+            def acquire(self, exclude=None, model=""):
+                return SimpleNamespace(name="a", proxy="", session="s")
+
+            def release(self, acc):
+                pass
+
+            def report_success(self, acc, usage=None, model=""):
+                self.successes.append((acc.name, dict(usage or {}), model))
+
+        class FakeUsage:
+            def __init__(self):
+                self.entries = []
+
+            def record(self, **kwargs):
+                self.entries.append(kwargs)
+                return kwargs
+
+        class FakeModelsClient:
+            def stream_open(self, *args, **kwargs):
+                return (SimpleNamespace(close=lambda: None),
+                        SimpleNamespace(status=200))
+
+            def release_stream(self, *args, **kwargs):
+                pass
+
+        class FakeGateway:
+            def __init__(self):
+                self.cfg = {
+                    "max_retries": 0,
+                    "stream_idle_timeout": 1,
+                    "stream_ping_interval": 1,
+                    "stream_first_chunk_timeout": 1,
+                    "stream_open_max_seconds": 2,
+                }
+                self.pool = FakePool()
+                self.usage = FakeUsage()
+                self.models_client = FakeModelsClient()
+                self.logs = []
+
+            def outward_model_id(self, requested):
+                return requested or "fake-model"
+
+            def display_model(self, requested, upstream):
+                return upstream or requested or "fake-model"
+
+            def log(self, message):
+                self.logs.append(message)
+
+        gw = FakeGateway()
+        chunk = (
+            b'data: {"id":"chatcmpl-fake","model":"fake-model","choices":'
+            b'[{"index":0,"delta":{"content":"hi"}}],"usage":'
+            b'{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3,'
+            b'"points_consumed":1}}\n\n'
+        )
+        writer = FailCompletedWriter()
+
+        class StubHandler(Handler):
+            def send_response(self, *args, **kwargs):
+                pass
+
+            def send_header(self, *args, **kwargs):
+                pass
+
+            def end_headers(self):
+                pass
+
+            def _client_gone(self):
+                return False
+
+            def _read_stream_chunk(self, conn, resp, budget, ping_interval=15):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        h = object.__new__(StubHandler)
+        h.gateway = gw
+        h.wfile = writer
+        h.close_connection = False
+        h._chunks = [chunk]
+        h._responses_stream(
+            {"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            "fake-model", "fake-model")
+
+        self.assertEqual(attempts["completed"], 1)
+        self.assertEqual(gw.pool.successes[0][1]["points_consumed"], 1)
+        self.assertEqual(len(gw.usage.entries), 1)
+        entry = gw.usage.entries[0]
+        self.assertEqual(entry["status"], 0)
+        self.assertEqual(entry["usage"]["points_consumed"], 1)
+        self.assertIn("before response.completed", entry["error"])
+        self.assertNotIn("http=200", "\n".join(gw.logs))
 
 
 class KeepalivePathTestCase(unittest.TestCase):

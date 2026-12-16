@@ -2029,14 +2029,23 @@ class Handler(BaseHTTPRequestHandler):
             resp_final = self._responses_from_chat(
                 obj, gw.display_model(requested, obj.get("model") or ""))
             resp_final["status"] = "completed"
-            if not _evt("response.completed", {"response": resp_final,
-                                               "sequence_number": seq[0]}):
-                gw.log(f"[responses] {acc.name} {model} client disconnected "
-                       "before response.completed")
-                return
             elapsed = time.time() - started
             ttfb = (first_chunk_at - started) if first_chunk_at else elapsed
+            delivered = _evt("response.completed", {"response": resp_final,
+                                                     "sequence_number": seq[0]})
+            # 上游流已经完整消费完；即使下游在最后一帧断开，也要记录实际消耗。
+            # 账号侧按上游成功处理，请求账本则记中断，不能记 http=200。
             gw.pool.report_success(acc, usage, model=model)
+            if not delivered:
+                error = "client disconnected before response.completed"
+                gw.usage.record(account=acc.name, model=model, status=0,
+                                usage=usage, latency=elapsed, ttfb=ttfb,
+                                kind="responses", error=error, stream=True,
+                                proxy=acc.proxy)
+                gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s "
+                       f"{human_usage(usage)}{_rate(usage, elapsed)} "
+                       f"ttfb={ttfb:.2f}s error={error}")
+                return
             gw.usage.record(account=acc.name, model=model, status=200, usage=usage,
                             latency=elapsed, ttfb=ttfb, stream=True,
                             kind="responses", proxy=acc.proxy)
@@ -2068,7 +2077,12 @@ class Handler(BaseHTTPRequestHandler):
         content = msg.get("content") or ""
         reasoning = msg.get("reasoning_content") or ""
         usage = obj.get("usage") or {}
-        ctd = usage.get("completion_tokens_details") or {}
+        ptd = usage.get("prompt_tokens_details")
+        ctd = usage.get("completion_tokens_details")
+        if not isinstance(ptd, dict):
+            ptd = {}
+        if not isinstance(ctd, dict):
+            ctd = {}
 
         def _token_int(value: Any) -> int:
             """Codex 的 completed usage 要求 i64；上游显式 null 必须归一成 0。"""
@@ -2106,8 +2120,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total_tokens": _token_int(usage.get("total_tokens")),
                     "input_tokens_details": {
                         "cached_tokens": _token_int(
-                            usage.get("prompt_tokens_details", {}).get(
-                                "cached_tokens"))},
+                            ptd.get("cached_tokens"))},
                     "output_tokens_details": {
                         "reasoning_tokens": _token_int(
                             ctd.get("reasoning_tokens"))},
