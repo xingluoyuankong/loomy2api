@@ -83,10 +83,14 @@ class ResponsesStreamTestCase(_Harness, unittest.TestCase):
 
     def test_first_event_before_upstream_done(self):
         self.upstream.stream_delay = 2.0
+        # Include a tool call so the finalize path's function-call events are
+        # covered too; Codex also expects their data.type to match event.name.
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.request("POST", "/v1/responses",
                      body=json.dumps({"model": "fake-model", "stream": True,
-                                      "input": "hi"}),
+                                      "input": "hi",
+                                      "tools": [{"type": "function", "name": "f",
+                                                 "parameters": {"type": "object"}}]}),
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         self.assertEqual(resp.status, 200)
@@ -102,6 +106,29 @@ class ResponsesStreamTestCase(_Harness, unittest.TestCase):
         self.assertIn("response.reasoning_summary_text.delta", text)
         self.assertIn("response.output_text.delta", text)
         self.assertIn("response.completed", text)
+        # Codex 从 data JSON 的顶层 type 识别 Responses 事件，不能只有
+        # SSE event 行；逐帧校验防止再次发出无 type 的 completed。
+        events = []
+        for block in text.split("\n\n"):
+            event_name = data = None
+            for line in block.splitlines():
+                if line.startswith("event: "):
+                    event_name = line[7:]
+                elif line.startswith("data: "):
+                    data = line[6:]
+            if event_name:
+                events.append((event_name, json.loads(data)))
+        self.assertTrue(events)
+        for event_name, payload in events:
+            self.assertEqual(payload["type"], event_name)
+        completed = [payload for name, payload in events
+                     if name == "response.completed"][-1]
+        usage = completed["response"]["usage"]
+        self.assertIsInstance(usage["input_tokens"], int)
+        self.assertIsInstance(usage["output_tokens"], int)
+        self.assertIsInstance(usage["total_tokens"], int)
+        self.assertIsInstance(usage["input_tokens_details"]["cached_tokens"], int)
+        self.assertIsInstance(usage["output_tokens_details"]["reasoning_tokens"], int)
         # 思考增量内容确实发出来了（不是只发空壳事件）
         self.assertIn("think ", text)
         self.assertIn("hello", text)

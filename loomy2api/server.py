@@ -1796,6 +1796,11 @@ class Handler(BaseHTTPRequestHandler):
         seq = [0]
 
         def _evt(name: str, payload: dict) -> bool:
+            # Codex 的 Responses SSE 解析器从 data JSON 的顶层 ``type``
+            # 识别事件，不能只依赖 ``event:`` 行。这里统一覆盖调用方传入的
+            # 内部 item/content type，避免 output_text 之类错误值漏到协议层。
+            payload = dict(payload)
+            payload["type"] = name
             try:
                 self.wfile.write(
                     f"event: {name}\ndata: ".encode("utf-8")
@@ -1896,7 +1901,7 @@ class Handler(BaseHTTPRequestHandler):
                         return False
                 content_parts.append(d["content"])
                 if not _evt("response.output_text.delta", {
-                        "type": "output_text", "text": d["content"],
+                        "text": d["content"],
                         "item_id": msg_id, "output_index": msg_out_index,
                         "content_index": 0, "sequence_number": seq[0]}):
                     return False
@@ -1978,11 +1983,11 @@ class Handler(BaseHTTPRequestHandler):
                              "arguments": t["args"], "status": "completed"},
                     "sequence_number": seq[0]})
                 _evt("response.function_call_arguments.delta", {
-                    "type": "function_call_arguments", "item_id": call_id,
+                    "item_id": call_id,
                     "output_index": out_index, "content_index": 0,
                     "delta": t["args"], "sequence_number": seq[0]})
                 _evt("response.function_call_arguments.done", {
-                    "type": "function_call_arguments", "item_id": call_id,
+                    "item_id": call_id,
                     "output_index": out_index, "content_index": 0,
                     "arguments": t["args"], "sequence_number": seq[0]})
                 _evt("response.output_item.done", {
@@ -1995,7 +2000,7 @@ class Handler(BaseHTTPRequestHandler):
             if msg_open:
                 content = "".join(content_parts)
                 _evt("response.output_text.done", {
-                    "type": "output_text", "text": content,
+                    "text": content,
                     "item_id": msg_id, "output_index": msg_out_index,
                     "content_index": 0, "sequence_number": seq[0]})
                 _evt("response.output_item.done", {
@@ -2024,8 +2029,11 @@ class Handler(BaseHTTPRequestHandler):
             resp_final = self._responses_from_chat(
                 obj, gw.display_model(requested, obj.get("model") or ""))
             resp_final["status"] = "completed"
-            _evt("response.completed", {"response": resp_final,
-                                        "sequence_number": seq[0]})
+            if not _evt("response.completed", {"response": resp_final,
+                                               "sequence_number": seq[0]}):
+                gw.log(f"[responses] {acc.name} {model} client disconnected "
+                       "before response.completed")
+                return
             elapsed = time.time() - started
             ttfb = (first_chunk_at - started) if first_chunk_at else elapsed
             gw.pool.report_success(acc, usage, model=model)
@@ -2061,6 +2069,12 @@ class Handler(BaseHTTPRequestHandler):
         reasoning = msg.get("reasoning_content") or ""
         usage = obj.get("usage") or {}
         ctd = usage.get("completion_tokens_details") or {}
+
+        def _token_int(value: Any) -> int:
+            """Codex 的 completed usage 要求 i64；上游显式 null 必须归一成 0。"""
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return 0
+            return max(0, int(value))
         output: list = []
         if reasoning:
             output.append({"type": "reasoning",
@@ -2087,12 +2101,16 @@ class Handler(BaseHTTPRequestHandler):
                 "output_text": content, "error": None,
                 "incomplete_details": None,
                 "usage": {
-                    "input_tokens": usage.get("prompt_tokens", 0),
-                    "output_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
-                    "input_tokens_details": {"cached_tokens": 0},
+                    "input_tokens": _token_int(usage.get("prompt_tokens")),
+                    "output_tokens": _token_int(usage.get("completion_tokens")),
+                    "total_tokens": _token_int(usage.get("total_tokens")),
+                    "input_tokens_details": {
+                        "cached_tokens": _token_int(
+                            usage.get("prompt_tokens_details", {}).get(
+                                "cached_tokens"))},
                     "output_tokens_details": {
-                        "reasoning_tokens": ctd.get("reasoning_tokens", 0)},
+                        "reasoning_tokens": _token_int(
+                            ctd.get("reasoning_tokens"))},
                 }}
 
     def _maybe_compress(self, req: Dict[str, Any], model: str) -> None:
