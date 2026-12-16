@@ -575,9 +575,9 @@ async function wxLinkPoll() {
   try {
     const r = await api('/api/panel/login/poll?state=' + encodeURIComponent(WX_STATE));
     if (r.status === 'needs_phone') {
-      stopWxPoll();
-      $('wxWatch').innerHTML = '';
-      wxNote('微信已授权 ✅ 但该微信还没绑手机号 —— 回到登录页切到「手机号 + 密码」完成绑定（即注册）。', 'info');
+      // 登录页可以继续用手机号+密码完成入池；保持轮询，成功后自动收尾。
+      $('wxWatch').innerHTML = '<span class="spin"></span>等待手机号登录完成…';
+      wxNote('微信已授权 ✅ 但该微信还没绑手机号 —— 在登录页切到「手机号 + 密码」完成登录。', 'info');
       return;
     }
     if (r.done) {

@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
 <head>
+<!-- loomy2api login-link build 2026-12-16-r4 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>loomy2api · 登录</title>
@@ -103,7 +104,7 @@ button.primary:disabled{opacity:.5;cursor:not-allowed}
 'use strict';
 const $ = (id) => document.getElementById(id);
 const KEY = localStorage.getItem('loomy2api_key') || '';
-const STATE = new URLSearchParams(location.search).get('state') || '';
+let STATE = new URLSearchParams(location.search).get('state') || '';
 try {
   const t = localStorage.getItem('loomy2api_theme') || 'light';
   const dark = t === 'dark' || (t === 'system' &&
@@ -122,8 +123,12 @@ async function api(path, body) {
   const headers = {};
   if (KEY) headers['Authorization'] = 'Bearer ' + KEY;
   if (body) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, { method: body ? 'POST' : 'GET', headers,
-                                  body: body ? JSON.stringify(body) : undefined });
+  // body is a plain object here. fetch() does not JSON-encode objects by
+  // itself; passing one through produces "[object Object]" and the server
+  // sees a malformed request (historically 501 Unsupported method).
+  const encoded = body === undefined || body === null ? undefined : JSON.stringify(body);
+  const res = await fetch(path, { method: encoded !== undefined ? 'POST' : 'GET', headers,
+                                  body: encoded });
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (!res.ok) {
@@ -145,6 +150,7 @@ $('tPwd').onclick = () => tab('pwd');
 
 /* ---------- 微信扫码（服务端长轮询取 code） ---------- */
 let QR_TIMER = null;
+let QR_RECOVERING = false;
 
 function st(text, kind) { const el = $('st'); if (el) el.innerHTML = text ? (kind === 'spin' ? '<span class="spin"></span>' + text : text) : ''; }
 
@@ -171,6 +177,15 @@ async function qrPoll() {
     }
     finish(r);
   } catch (e) {
+    // 服务重启/会话过期时后端会返回 400。自动带着同一个 state 重建
+    // 二维码；不要无休止地轮询一个已不存在的会话。
+    if (!QR_RECOVERING && /会话不存在|过期|重新生成/.test(e.message || '')) {
+      QR_RECOVERING = true;
+      stopQr();
+      st('登录会话已刷新，正在重新生成二维码…', 'spin');
+      try { await boot(); } finally { QR_RECOVERING = false; }
+      return;
+    }
     st('网络波动，继续重试…', 'spin');
     schedule();
   }
@@ -185,8 +200,10 @@ async function pwdLogin() {
   const btn = $('btnPwd');
   btn.disabled = true; btn.textContent = '登录中…';
   try {
-    const r = await api('/api/panel/accounts', { method: 'POST',
-      body: JSON.stringify({ name: '', loginid: phone, password: pass, login: true }) });
+    // api() accepts a plain payload object and performs the JSON encoding.
+    const r = await api('/api/panel/accounts', {
+      name: '', loginid: phone, password: pass, login: true, state: STATE,
+    });
     if (r.logged_in === false) throw new Error(r.error || '登录失败');
     finish(r);
   } catch (e) {
@@ -221,8 +238,17 @@ async function boot() {
     // 把 URL 里的 state 带上：后端复用这个会话生成二维码，
     // 面板向导轮询同一个 state 才能收到完成（不带就会另起会话，向导永远等不到）
     const r = await api('/api/panel/login/wechat/qr/start', { name: '', state: STATE });
+    // 会话过期时后端会新建 state；后续轮询必须使用后端返回的新值，
+    // 否则页面会一直轮询一个已经不存在的会话（表现为“网络波动”）。
+    if (r.state && r.state !== STATE) {
+      const u = new URL(location.href);
+      u.searchParams.set('state', r.state);
+      history.replaceState(null, '', u);
+    }
+    STATE = r.state || STATE;
     const img = document.createElement('img');
     img.src = r.qr_url; img.alt = '微信扫码';
+    img.onerror = () => show('二维码图片加载失败，请检查网络后刷新本页。', 'err');
     const box = $('qrBox');
     box.innerHTML = ''; box.appendChild(img);
     st('等待扫码…', 'spin');

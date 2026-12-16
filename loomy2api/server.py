@@ -223,7 +223,8 @@ def _security_headers(cfg) -> Dict[str, str]:
     return {
         "Content-Security-Policy": (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https://open.weixin.qq.com; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
@@ -1060,6 +1061,10 @@ class Handler(BaseHTTPRequestHandler):
         日志里会出现 ``[req:xxxxxxxx]``，错误响应里回传同一个 ID ——
         客户端贴过来的报错能直接对上网关日志里那几行。
         """
+        # HTTP/1.1 keep-alive reuses this Handler for multiple requests.
+        # Reset the body-read latch per request; otherwise the second POST
+        # on a connection sees an empty body (panel start→poll regression).
+        self._body_read = False
         rid = uuid.uuid4().hex[:8]
         self._req_id = rid
         try:
@@ -1202,7 +1207,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         for key, value in _security_headers(self.gateway.cfg).items():
             self.send_header(key, value)
         self.end_headers()
@@ -1218,6 +1225,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def _request_origin(self) -> str:
+        """Return the browser-visible panel origin for generated links.
+
+        A container listens on 0.0.0.0, but users can reach it through a LAN
+        address or a reverse-proxy hostname. Never turn that into 127.0.0.1:
+        a browser on another machine would connect to itself.
+        """
+        forwarded = (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
+        host = forwarded or (self.headers.get("Host") or "").strip()
+        if not host:
+            return ""
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https" if str(self.headers.get("X-Forwarded-Ssl") or "").lower() == "on" else "http"
+        return f"{proto}://{host}".rstrip("/")
 
     def _panel_api(self, path: str) -> None:
         payload = self._read_json()
@@ -1242,7 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/panel/redeem": panel.redeem,
             "/api/panel/invite": panel.bind_invite,
             "/api/panel/login/wechat/start": panel.login_wechat_start,
-            "/api/panel/login/wechat/qr/start": panel.login_wechat_qr_start,
+            "/api/panel/login/wechat/qr/start": lambda p: panel.login_wechat_qr_start(
+                p, panel_base=self._request_origin()),
             "/api/panel/login/wechat/qr/poll": panel.login_wechat_qr_poll,
             "/api/panel/login/wechat/browser": panel.login_wechat_browser,
             "/api/panel/login/wechat/cancel": panel.login_wechat_cancel,
