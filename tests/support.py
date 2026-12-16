@@ -119,6 +119,8 @@ class FakeUpstream:
         #: 首块延迟（秒）：发完响应头后、发第一块 SSE 前先睡这么久，
         #: 模拟上游慢 prefill（头快、首字慢），供真流式心跳测试用。
         self.stream_delay = 0.0
+        #: 为 True 时在 chat SSE 中加入一条 function tool_call 增量。
+        self.stream_tool_calls = False
         #: 响应头延迟（秒）：发响应头之前先睡，模拟大 prompt 上游
         #: prefill 期间迟迟不回头（2026-12-15 stream 全灭的形态）。
         self.header_delay = 0.0
@@ -244,9 +246,17 @@ class FakeUpstream:
                     {"choices": [{"index": 0, "delta": {"role": "assistant",
                                                         "reasoning_content": "think "}}]},
                     {"choices": [{"index": 0, "delta": {"content": "hello"}}]},
-                    {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 4,
-                                              "points_consumed": 1}},
                 ]
+                if fake.stream_tool_calls:
+                    chunks.append({"choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0, "id": "call_fake", "type": "function",
+                            "function": {"name": "f", "arguments": '{"x":1}'},
+                        }],
+                    }}]})
+                chunks.append({"choices": [], "usage": {
+                    "prompt_tokens": 2, "completion_tokens": 4,
+                    "points_consumed": 1}})
                 for chunk in chunks:
                     payload = {"id": "chatcmpl-fake", "model": model, **chunk}
                     self.wfile.write(

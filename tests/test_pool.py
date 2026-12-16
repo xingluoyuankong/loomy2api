@@ -323,6 +323,8 @@ class TestSessionLifecycle(unittest.TestCase):
         ])
         pool = AccountPool(self.cfg)
         pool.save(force=True)
+        if os.name != "posix":
+            self.skipTest("POSIX file modes are not enforced on Windows")
         mode = stat.S_IMODE(os.stat(self.dir / "accounts.json").st_mode)
         self.assertEqual(mode, 0o600)
 
