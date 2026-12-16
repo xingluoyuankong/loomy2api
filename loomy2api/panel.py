@@ -249,14 +249,16 @@ class Panel:
         loginid = str(payload.get("loginid") or "").strip()
         password = str(payload.get("password") or "")
         session = str(payload.get("session") or "").strip()
-        if not name:
-            raise PoolError("账号名不能为空 / name is required")
         if not loginid and not session:
             raise PoolError("需要手机号和密码，或直接提供一个 session / "
                             "provide phone+password, or a session")
         if loginid and not password and not session:
             raise PoolError("只给手机号时还需要密码 / password required with phone")
 
+        if not name:
+            # 面板/登录链接里的账号名是可选项：留空时按手机号尾号生成，
+            # 并避免与已有账号重名（此前这里直接 400，导致扫码后绑手机失败）。
+            name = self._unique_name("", loginid or "manual")
         acc = self.pool.add_account(name, loginid=loginid, password=password,
                                     session=session,
                                     proxy=str(payload.get("proxy") or ""))
@@ -268,6 +270,10 @@ class Panel:
                 self.pool.refresh_quota(acc)
                 result["logged_in"] = True
                 result["userid"] = acc.userid
+                flow_state = str(payload.get("state") or "").strip()
+                if flow_state and self.flows.get(flow_state) is not None:
+                    self.flows.finish(flow_state, account=acc.name,
+                                      userid=acc.userid, phone=loginid)
             except (AccountError, PoolError) as exc:
                 result["logged_in"] = False
                 result["error"] = str(exc)
@@ -866,7 +872,8 @@ class Panel:
 
     # ----------------------------------------- 微信扫码（服务端取码，全自动）
 
-    def login_wechat_qr_start(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def login_wechat_qr_start(self, payload: Dict[str, Any],
+                              *, panel_base: str = "") -> Dict[str, Any]:
         """生成二维码（服务端拉授权页取 uuid），返回可直接内嵌的图片地址。
 
         这是主链路：面板显示二维码 → 轮询本接口 → 服务端长轮询微信取 code →
@@ -879,9 +886,11 @@ class Panel:
         state = str(payload.get("state") or "").strip()
         flow = self.flows.get(state) if state else None
         if flow is None:
-            # 会话不在（过期 / 服务重启 / 直接打开链接页）：就地建一个，
-            # 保证二维码一定能出来，不把用户挡回去
-            flow = self.flows.start(name=str(payload.get("name") or "").strip())
+            # 会话不在（过期 / 服务重启 / 直接打开链接页）：就地重建。
+            # 必须保留请求里的 state：主面板仍在轮询它，换成随机值会让
+            # 两个页面永远对不上，表现为二维码页反复“网络波动”。
+            flow = self.flows.start(name=str(payload.get("name") or "").strip(),
+                                    state=state)
             state = flow["state"]
         else:
             self.log(f"[panel] 微信二维码：复用登录链接带来的会话"
@@ -893,14 +902,18 @@ class Panel:
             raise PoolError(f"获取微信二维码失败：{exc}") from exc
         self.flows.update(state, mode="wechat-qr", uuid=qr["uuid"], status="pending")
         self.log(f"[panel] 微信二维码已生成（state={state[:8]}… uuid={qr['uuid']}）")
+        # 优先使用浏览器访问面板时的 Host。容器部署的 host 是 0.0.0.0，
+        # 若改写成 127.0.0.1，局域网访问者打开链接会请求自己的电脑，
+        # 登录页就会一直报“网络波动”。只有非容器/无 Host 时才回退配置。
+        base = str(panel_base or "").strip().rstrip("/") or self._panel_base()
         return {"ok": True, "state": state, "qr_url": qr["qr_url"],
-                "link": self._panel_base() + "/panel/login-link?state=" + state,
+                "link": base + "/panel/login-link?state=" + state,
                 "expires_in": 240}
 
     def _panel_base(self) -> str:
         host = str(self.gw.cfg.get("host") or "127.0.0.1")
         if host in ("0.0.0.0", "::", ""):
-            host = "127.0.0.1"     # 给用户的链接必须能直接打开
+            host = "127.0.0.1"
         return f"http://{host}:{int(self.gw.cfg.get('port') or 17890)}"
 
     def login_link_page(self) -> bytes:

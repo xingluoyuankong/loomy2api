@@ -97,12 +97,13 @@ class TestParseCallback(unittest.TestCase):
 
 
 class TestWechatEndpoints(PanelHarness, unittest.TestCase):
-    def _post(self, path, payload):
+    def _post(self, path, payload, headers=None):
         import urllib.request
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.base + path, data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST")
         return json.loads(urllib.request.urlopen(req, timeout=30).read())
 
     def _start(self):
@@ -283,12 +284,13 @@ class TestQrEndpoints(PanelHarness, unittest.TestCase):
         super().setUp()
         self.pool_client = self.gateway.pool.client
 
-    def _post(self, path, payload):
+    def _post(self, path, payload, headers=None):
         import urllib.request
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.base + path, data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST")
         return json.loads(urllib.request.urlopen(req, timeout=30).read())
 
     def _patch(self, qr=None, poll=None):
@@ -310,6 +312,29 @@ class TestQrEndpoints(PanelHarness, unittest.TestCase):
         self.assertEqual(r["qr_url"], "https://open.weixin.qq.com/connect/qrcode/U1")
         self.assertTrue(r["state"])
 
+    def test_qr_start_link_uses_browser_host(self):
+        """局域网/反代访问时，登录链接必须沿用用户访问面板的地址。
+
+        回归：容器内 host=0.0.0.0，旧实现把链接改写成 127.0.0.1；
+        另一台电脑打开后会连到它自己，登录页持续报“网络波动”。
+        """
+        self._patch(qr=lambda **kw: {"uuid": "U-LAN", "qr_url": "q", "auth_url": "x",
+                                     "page_bytes": 1})
+        r = self._post("/api/panel/login/wechat/qr/start", {},
+                       headers={"Host": "192.168.31.113:17890"})
+        self.assertTrue(r["link"].startswith(
+            "http://192.168.31.113:17890/panel/login-link?state="))
+        self.assertNotIn("127.0.0.1", r["link"])
+
+    def test_qr_start_link_uses_forwarded_origin(self):
+        self._patch(qr=lambda **kw: {"uuid": "U-PROXY", "qr_url": "q", "auth_url": "x",
+                                     "page_bytes": 1})
+        r = self._post("/api/panel/login/wechat/qr/start", {},
+                       headers={"X-Forwarded-Host": "loomy.example.com",
+                                "X-Forwarded-Proto": "https"})
+        self.assertTrue(r["link"].startswith(
+            "https://loomy.example.com/panel/login-link?state="))
+
     def test_qr_start_reuses_link_page_state(self):
         """登录链接页带 ?state= 进来：必须复用该会话，不能另起新会话。
 
@@ -330,13 +355,52 @@ class TestQrEndpoints(PanelHarness, unittest.TestCase):
         flow = self.gateway.panel.flows.get(state_a)
         self.assertEqual(flow["uuid"], "U2")
 
-    def test_qr_start_without_state_creates_new(self):
+    def test_qr_start_preserves_missing_flow_state(self):
+        """进程内会话丢失后重建二维码，也必须保留面板正在轮询的 state。"""
         self._patch(qr=lambda **kw: {"uuid": "U3", "qr_url": "q3", "auth_url": "x",
                                      "page_bytes": 1})
         r = self._post("/api/panel/login/wechat/qr/start",
-                       {"name": "", "state": "expired-or-bogus"})
+                       {"name": "", "state": "expired-or-lost"})
         self.assertTrue(r["ok"])
-        self.assertTrue(r["state"] and r["state"] != "expired-or-bogus")
+        self.assertEqual(r["state"], "expired-or-lost")
+        self.assertIn("state=expired-or-lost", r["link"])
+        self.assertEqual(self.gateway.panel.flows.get("expired-or-lost")["uuid"], "U3")
+
+    def test_qr_start_without_state_creates_new(self):
+        self._patch(qr=lambda **kw: {"uuid": "U4", "qr_url": "q4", "auth_url": "x",
+                                     "page_bytes": 1})
+        r = self._post("/api/panel/login/wechat/qr/start", {"name": ""})
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["state"])
+
+    def test_qr_start_then_poll_on_same_keepalive_connection(self):
+        """HTTP/1.1 keep-alive 上连续两个 POST 都必须各自读到 body。
+
+        回归：_body_read 只在连接 setup 时复位，第二个 POST 的 state
+        被读成空字符串，真实浏览器 start→poll 稳定 400。
+        """
+        import http.client
+        self._patch(qr=lambda **kw: {"uuid": "U-KEEP", "qr_url": "q", "auth_url": "x",
+                                     "page_bytes": 1},
+                    poll=lambda uuid, last="", timeout=0: {
+                        "errcode": wechat.ERR_WAITING, "code": "",
+                        "text": "等待扫码", "raw": ""})
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        self.addCleanup(conn.close)
+        body = json.dumps({}).encode("utf-8")
+        conn.request("POST", "/api/panel/login/wechat/qr/start", body,
+                     {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        start = json.loads(resp.read())
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(start["state"])
+        poll_body = json.dumps({"state": start["state"]}).encode("utf-8")
+        conn.request("POST", "/api/panel/login/wechat/qr/poll", poll_body,
+                     {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        poll = json.loads(resp.read())
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(poll["status"], "waiting")
 
     def test_qr_poll_waiting(self):
         self._patch(qr=lambda **kw: {"uuid": "U1", "qr_url": "q", "auth_url": "x",

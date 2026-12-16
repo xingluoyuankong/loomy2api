@@ -19,6 +19,7 @@ state 只存在进程内（不落 /tmp——Windows 上那条路不可用，参�
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 import time
@@ -51,8 +52,17 @@ class LoginFlow:
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ 生命周期
-    def start(self, phone: str = "", name: str = "") -> Dict[str, Any]:
-        state = secrets.token_urlsafe(18)
+    def start(self, phone: str = "", name: str = "", state: str = "") -> Dict[str, Any]:
+        requested = str(state or "").strip()
+        if requested:
+            # The link page may carry a state created by the panel. If the
+            # in-memory flow was lost (restart / expiry), keep that same state
+            # instead of inventing a new one: the panel is still polling it.
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", requested):
+                raise FlowError("登录会话 state 格式不合法")
+            state = requested
+        else:
+            state = secrets.token_urlsafe(18)
         now = time.time()
         item = {
             "state": state,

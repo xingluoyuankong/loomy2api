@@ -159,6 +159,28 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
         self.assertEqual(entry["identity"]["devid"], payload["identity"]["devid"])
         self.assertIn("new", self.gateway.pool.client.fills)
 
+    def test_add_account_without_name_generates_unique_name(self):
+        status, payload = self.post("/api/panel/accounts", {
+            "loginid": "13900000002", "password": "pw", "login": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["name"].startswith("loomy-"))
+        self.assertTrue(payload["logged_in"])
+        self.assertIsNotNone(self.gateway.pool.get(payload["name"]))
+
+    def test_add_account_password_completes_login_link_flow(self):
+        flow = self.gateway.panel.flows.start(name="")
+        state = flow["state"]
+        status, payload = self.post("/api/panel/accounts", {
+            "name": "", "loginid": "13900000002", "password": "pw",
+            "login": True, "state": state,
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["logged_in"])
+        polled = self.gateway.panel.flows.get(state)
+        self.assertEqual(polled["status"], "done")
+        self.assertEqual(polled["account"], payload["name"])
+
     def test_add_account_with_session_only(self):
         _s, payload = self.post("/api/panel/accounts", {
             "name": "shared", "session": "borrowed-session"})

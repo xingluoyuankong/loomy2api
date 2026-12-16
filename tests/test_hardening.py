@@ -25,6 +25,7 @@ class TestHealthAndHeaders(PanelHarness, unittest.TestCase):
         headers = response.headers
         csp = headers.get("Content-Security-Policy") or ""
         self.assertIn("default-src 'self'", csp)
+        self.assertIn("img-src 'self' data: https://open.weixin.qq.com", csp)
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
