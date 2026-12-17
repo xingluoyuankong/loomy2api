@@ -1123,7 +1123,7 @@ function showPgResult(msg, finish, usage, ms, streamed) {
 
 /* ------------------------------------------------------- 模型与档位 */
 
-async function loadModels() {
+async function loadModels(refresh) {
   try {
     // 各模型实测单价来自「积分构成」的流水聚合（LAST_PRICING）。
     // 若用户直接进入本页（没先访问积分页），LAST_PRICING 是空的 ——
@@ -1139,9 +1139,16 @@ async function loadModels() {
           (s, a) => s + (a.records_total || (a.records || []).length), 0);
       } catch (e2) { /* 拉不到就按原样显示「暂无流水」 */ }
     }
-    const data = await api('/api/panel/models');
+    const data = await api('/api/panel/models' + (refresh ? '?refresh=1' : ''));
     $('mdCount').textContent = data.models.length + ' 个 · 默认 ' + data.default_model
       + (LAST_RECORDS_TOTAL ? ' · 上游流水 ' + LAST_RECORDS_TOTAL + ' 条' : '');
+    const meta = [];
+    if (data.models_refreshed_at) meta.push('目录更新 ' + when(data.models_refreshed_at));
+    if (data.models_refresh_error) meta.push('刷新失败，保留旧目录：' + data.models_refresh_error);
+    if (!data.models.some((m) => m.id === data.default_model)) {
+      meta.push('默认模型不在当前目录中');
+    }
+    $('mdMeta').textContent = meta.join(' · ');
     const sel = $('pgModel');
     if (sel) {
       const prev = sel.value;
@@ -1187,7 +1194,13 @@ async function loadModels() {
         + '<td>' + (m.is_default ? '<span class="badge b-accent">默认</span>' : '') + '</td>'
         + '</tr>';
     }).join('') : '<tr><td colspan="7" class="empty">上游未返回模型（未登录？）</td></tr>';
-  } catch (e) { maybeShowLogin(e); toast('读取模型失败：' + e.message, 'err'); }
+    if (refresh && data.models_refresh_error) throw new Error(data.models_refresh_error);
+    return true;
+  } catch (e) {
+    maybeShowLogin(e);
+    toast((refresh ? '刷新模型失败：' : '读取模型失败：') + e.message, 'err');
+    return false;
+  }
 }
 
 /* --------------------------------------------------------- 代理出口 */
@@ -1338,8 +1351,20 @@ async function init() {
   $('s-pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') smsPassLogin(); });
   $('s-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') smsSubmit(); });
   $('btnRefresh').onclick = () => {
-    loadView(VIEW);
     if (VIEW === 'accounts') loadState(true);
+    else if (VIEW === 'models') loadModels(true);
+    else loadView(VIEW);
+  };
+  $('mdRefresh').onclick = async () => {
+    const btn = $('mdRefresh');
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    try {
+      if (await loadModels(true)) toast('模型目录已刷新', 'ok');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⟳ 刷新模型';
+    }
   };
   $('saveKey').onclick = () => {
     KEY = $('apiKey').value.trim();

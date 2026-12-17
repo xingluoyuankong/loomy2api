@@ -19,8 +19,8 @@
   "_api_keys": "empty list = the gateway needs no key. Set e.g. [\"sk-abc\"] to require Bearer/x-api-key. 首启自动生成时这里会是随机 Key。",
   "api_keys": [],
 
-  "default_model": "deepseek-v4.1-flash-1017",
-  "_models": "Outward ids are the official ones; the gateway translates the two DeepSeek aliases (deepseek-v4.1-flash, deepseek-v4.1-flash-1017) to the upstream ids. See GET /v1/models for the catalogue.",
+  "default_model": "deepseek-v4.1-flash-1214",
+  "_models": "See GET /v1/models for the live catalogue. Legacy DeepSeek aliases remain accepted for compatibility.",
 
   "timeout": 1200,
   "request_purpose": "chat.message",
@@ -38,6 +38,7 @@
   "cooldown_seconds": 300,
   "session_renew_before_days": 3,
   "quota_refresh_minutes": 30,
+  "models_refresh_hours": 1,
   "sessions_from_client": false,
 
   "_routing": "选号/冷却/粘性（借鉴 workbuddy2api-panel）。weighted = 三因子加权(余额×10 + 闲置×1 + 成功率×3) Top-N 抽签，防惊群。",

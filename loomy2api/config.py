@@ -83,6 +83,7 @@ DEFAULTS: Dict[str, Any] = {
     # 每个账号最多每 N 秒真正打一次上游 quota()（轻量，1 次调用）。
     # 后台守护线程的重型全量刷新仍走 quota_refresh_minutes。
     "panel_quota_refresh_seconds": 60,
+    "models_refresh_hours": 1,     # 模型目录定时刷新周期（最少 1 小时）
     "sessions_from_client": True, # also honour the desktop client's session
     "client_root": "",            # override the client's data dir (tests)
     # identity_mode: per_account → each account gets its own devid / campus id;
@@ -162,7 +163,7 @@ class Config(dict):
 
     #: 改这些键需要重启进程才生效（装配期字段）
     RESTART_KEYS = ("host", "port", "upstream", "account_base", "log_dir",
-                    "accounts_file")
+                    "accounts_file", "models_refresh_hours")
 
     def _file(self) -> Path:
         return Path(self.get("_config_path") or (PROJECT_ROOT / "config.json"))

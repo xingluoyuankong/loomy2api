@@ -87,6 +87,7 @@ class TestPanelPage(PanelHarness, unittest.TestCase):
         self.assertIn("/api/panel/state", body)      # 脚本里引用的接口
         self.assertIn("/api/panel/usage", body)
         self.assertIn("/api/panel/proxies", body)
+        self.assertIn("/api/panel/models' + (refresh ? '?refresh=1' : '')", body)
         self.assertIn("javascript", response.headers["Content-Type"])
 
     def test_root_serves_the_page(self):
