@@ -5,6 +5,7 @@
   "port": 17890,
 
   "upstream": "https://loomyad.xunfei.cn/api/v1",
+  "workspace_base": "https://loomy.xunfei.cn/api/workspace",
   "account_base": "https://account.xfinfr.com",
   "account_appid": "GM3LOOMY",
 

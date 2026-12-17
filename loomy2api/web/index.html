@@ -368,7 +368,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;border:1px so
         <h3>逐账号构成 <small>per account</small></h3>
         <div class="row" style="margin-bottom:10px"><button id="pCheckin">每日签到</button>
           <button id="pRefresh">重新拉取</button>
-          <span class="hint" style="margin:0">签到 = 上游 first-login（每日首次登录发放，幂等）；余额 = 长期余额，每日额度每天刷新；可用 = 余额 + 每日</span></div>
+          <span class="hint" style="margin:0">签到 = 官方 daily-check-in（当日幂等）；余额 = 长期余额，每日额度每天刷新；可用 = 余额 + 每日</span></div>
         <table><thead><tr><th>账号</th><th>手机号</th><th>长期余额</th><th>每日额度</th><th>可用</th><th>本次已扣</th><th>更新时间</th></tr></thead>
         <tbody id="pRows"><tr><td colspan="7" class="empty">—</td></tr></tbody></table>
       </section>
@@ -382,8 +382,8 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;border:1px so
     <!-- ============ 任务中心（平台客户端任务） ============ -->
     <section class="view" id="view-tasks">
       <section>
-        <h3>每日签到 <small>first-login reward</small></h3>
-        <div class="hint" style="margin:0 0 10px">上游每日首次登录发放积分奖励，重复调用幂等（已领返回「今日已领」）。</div>
+        <h3>每日签到 <small>daily-check-in</small></h3>
+        <div class="hint" style="margin:0 0 10px">调用官方每日签到接口，重复调用幂等（已领返回「今日已领」）。</div>
         <div class="row"><button class="primary" id="tCheckin">立即签到</button>
           <span class="hint" id="tCheckinInfo" style="margin:0"></span></div>
       </section>

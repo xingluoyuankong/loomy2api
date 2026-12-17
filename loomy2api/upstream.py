@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import constants as C
 from .httpc import json_body, open_stream, release_stream as http_release_stream, request as http_request
 
 __all__ = ["ModelGateway", "UpstreamError", "build_model_headers"]
@@ -61,6 +62,22 @@ class ModelGateway:
     def _headers(self, session: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         return build_model_headers(session, version=str(self.cfg.get("loomy_version") or ""),
                                    extra=extra)
+
+    @property
+    def workspace_base(self) -> str:
+        return str(self.cfg.get("workspace_base")
+                   or C.DEFAULT_WORKSPACE_BASE).rstrip("/")
+
+    def _workspace_url(self, suffix: str) -> str:
+        return f"{self.workspace_base}/{suffix.lstrip('/')}"
+
+    @staticmethod
+    def _workspace_headers(session: str) -> Dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "token": session,
+        }
 
     def _proxy(self, proxy: Optional[str] = None) -> str:
         """账号级代理优先，其次全局 proxy，最后直连。"""
@@ -133,6 +150,38 @@ class ModelGateway:
                 break
         return {"points_used": used, "credits": credits, "debits": debits,
                 "pages": pages, "records": len(seen)}
+
+    def points_summary(self, session: str,
+                       proxy: Optional[str] = None) -> Dict[str, Any]:
+        """GET the official workspace points summary."""
+        status, _headers, raw = http_request(
+            self._workspace_url("auth/points-summary"), method="GET",
+            headers=self._workspace_headers(session),
+            timeout=float(self.cfg.get("panel_timeout") or 60),
+            proxy=self._proxy(proxy))
+        payload = self._json("/api/workspace/auth/points-summary", status, raw)
+        if payload.get("success") is False:
+            error = payload.get("error")
+            message = error.get("message") if isinstance(error, dict) else error
+            raise UpstreamError(f"/api/workspace/auth/points-summary: {message}", status)
+        return payload
+
+    def points_daily_checkin(self, session: str, business_date: str,
+                             proxy: Optional[str] = None) -> Dict[str, Any]:
+        """POST the official daily check-in for an Asia/Shanghai date."""
+        body = json.dumps({"businessDate": str(business_date)},
+                          ensure_ascii=False).encode("utf-8")
+        status, _headers, raw = http_request(
+            self._workspace_url("points/daily-check-in"), method="POST",
+            headers=self._workspace_headers(session), body=body,
+            timeout=float(self.cfg.get("panel_timeout") or 60),
+            proxy=self._proxy(proxy))
+        payload = self._json("/api/workspace/points/daily-check-in", status, raw)
+        if payload.get("success") is False:
+            error = payload.get("error")
+            message = error.get("message") if isinstance(error, dict) else error
+            raise UpstreamError(f"/api/workspace/points/daily-check-in: {message}", status)
+        return payload
 
     def quota(self, session: str, proxy: Optional[str] = None) -> Dict[str, Any]:
         """→ ``{balance, daily_balance, available}``."""

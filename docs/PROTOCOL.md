@@ -16,6 +16,7 @@ iFlytek.
 | Component | Base URL | Purpose |
 |---|---|---|
 | Model gateway | `https://loomyad.xunfei.cn/api/v1` | OpenAI-compatible model access (`/chat/completions`, `/models`, `/images/generations`, `/embeddings`, `/search/tencent`, `/points/records`) |
+| Workspace API | `https://loomy.xunfei.cn/api/workspace` | Daily check-in and points summary (`/points/daily-check-in`, `/auth/points-summary`) |
 | Account service | `https://account.xfinfr.com` | Login, session issuing, userinfo |
 | Trade service | `https://trade.xfinfr.com` | Payment (not used here) |
 | Nexus gateway | `wss://dispatch-nexus.xfinfr.com/ws/loomy` | Remote-control channel (not used here) |
@@ -141,7 +142,24 @@ iFlytek account centre once, then reuse it forever.
 | `GET /team-points/balance` | team points (requires being switched to a team) |
 | `POST /points/first-login`, `GET/POST /points/activation` | onboarding bonus / invitation codes |
 
-### 5.1 Device identity fields (verified)
+### 5.1 Workspace points and check-in
+
+Daily check-in and its authoritative state use a separate host and auth shape
+from the model gateway. Send the session only as the `token` header, not as
+`Authorization`.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /api/workspace/points/daily-check-in` | Body `{businessDate: "YYYY-MM-DD"}`. Response `data.dailyCheckIn` has `status` (`available`, `claimed`, `inactive`), `amount`, `businessDate`, and `resetsAt`. |
+| `GET /api/workspace/auth/points-summary` | Returns `data.permanent`, `data.daily`, `data.dailyConsumed`, `data.dailyQuota`, and the current `data.dailyCheckIn`. |
+
+`businessDate` is the Asia/Shanghai calendar date. `dailyCheckIn.status ==
+"claimed"` is the source of truth for whether today's check-in is complete.
+`POST /points/first-login` is only for onboarding rewards and invitation data.
+The workspace base can be overridden with `workspace_base` in `config.json` or
+`LOOMY_WORKSPACE_BASE` in the environment.
+
+### 5.2 Device identity fields (verified)
 
 The only device-scoped values in the protocol are:
 

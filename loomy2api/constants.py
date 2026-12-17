@@ -20,6 +20,9 @@ from __future__ import annotations
 #: Model gateway (OpenAI-compatible: /chat/completions, /models, /embeddings, ...)
 DEFAULT_MODEL_BASE = "https://loomyad.xunfei.cn/api/v1"
 
+#: Workspace API (daily check-in, points summary)
+DEFAULT_WORKSPACE_BASE = "https://loomy.xunfei.cn/api/workspace"
+
 #: iFlytek account service (login / userinfo)
 DEFAULT_ACCOUNT_BASE = "https://account.xfinfr.com"
 

@@ -26,6 +26,7 @@ DEFAULTS: Dict[str, Any] = {
 
     # upstreams -----------------------------------------------------------
     "upstream": C.DEFAULT_MODEL_BASE,
+    "workspace_base": C.DEFAULT_WORKSPACE_BASE,
     "account_base": C.DEFAULT_ACCOUNT_BASE,
     "account_appid": C.DEFAULT_ACCOUNT_APPID,
     "access_key_id": "",          # empty → use the client-shipped constant
@@ -112,6 +113,7 @@ ENV_MAP = {
     "LOOMY_HOST": "host",
     "LOOMY_PORT": "port",
     "LOOMY_UPSTREAM": "upstream",
+    "LOOMY_WORKSPACE_BASE": "workspace_base",
     "LOOMY_ACCOUNT_BASE": "account_base",
     "LOOMY_AK_ID": "access_key_id",
     "LOOMY_AK_SECRET": "access_key_secret",
@@ -161,7 +163,7 @@ class Config(dict):
     # -- 热更新（借鉴 workbuddy2api-panel 的在线配置）----------------------
 
     #: 改这些键需要重启进程才生效（装配期字段）
-    RESTART_KEYS = ("host", "port", "upstream", "account_base", "log_dir",
+    RESTART_KEYS = ("host", "port", "upstream", "workspace_base", "account_base", "log_dir",
                     "accounts_file")
 
     def _file(self) -> Path:

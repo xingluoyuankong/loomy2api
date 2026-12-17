@@ -12,6 +12,13 @@ class FakeAcc:
 class FakeGw:
     def __init__(self):
         self.bound = []
+    def points_summary(self, session, proxy=None):
+        return {"success": True, "data": {
+            "permanent": 100, "daily": 50, "dailyQuota": 50,
+            "dailyConsumed": 0,
+            "dailyCheckIn": {"status": "available", "amount": 20,
+                             "businessDate": "2026-12-17",
+                             "resetsAt": "2026-12-18T00:00:00+08:00"}}}
     def points_first_login(self, session, proxy=None, device_id=""):
         name = session.replace("sess-", "")
         return {"code": "000000", "data": {"alreadyProcessed": True, "currentBalance": 100,
