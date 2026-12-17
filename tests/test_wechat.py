@@ -117,6 +117,16 @@ class TestWechatEndpoints(PanelHarness, unittest.TestCase):
         self.assertIn("loomy.xunfei.cn", r["url"])
         self.assertTrue(r["hint"])
 
+    def test_wechat_auth_log_omits_rcode(self):
+        state = self._start()["state"]
+        self._post("/api/panel/login/wechat/complete", {
+            "state": state,
+            "callback": "https://loomy.xunfei.cn/cb?code=WXLOG&state=" + state,
+        })
+        log = self.gateway.log.path.read_text(encoding="utf-8")
+        self.assertNotIn("rcode-wechat-test", log)
+        self.assertIn("rcode=yes", log)
+
     def test_start_url_has_our_state(self):
         r = self._start()
         q = urllib.parse.parse_qs(r["url"].split("?", 1)[1].split("#", 1)[0])

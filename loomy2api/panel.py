@@ -961,10 +961,11 @@ class Panel:
         except AccountError as exc:
             self._flow_fail(state, f"微信鉴权失败：{exc}")
             raise PoolError(f"微信鉴权失败：{exc}") from exc
-        self.log(f"[panel] 微信鉴权返回：{str(data)[:200]}")
-
         rcode = str(data.get("rcode") or "")
         bind = str(data.get("bind") or data.get("bindStatus") or "")
+        self.log(f"[panel] 微信鉴权返回：bind={bind or '-'} "
+                 f"isnew={data.get('isnew', data.get('isNew', ''))!r} "
+                 f"rcode={'yes' if rcode else 'no'}")
         if not rcode:
             msg = f"微信鉴权未返回 rcode：{str(data)[:160]}"
             self._flow_fail(state, msg)
@@ -1111,10 +1112,11 @@ class Panel:
         except AccountError as exc:
             self._flow_fail(state, f"微信鉴权失败：{exc}")
             raise PoolError(f"微信鉴权失败：{exc}") from exc
-        self.log(f"[panel] 微信鉴权返回：{str(data)[:200]}")
-
         rcode = str(data.get("rcode") or "")
         bind = str(data.get("bind") or data.get("bindStatus") or "")
+        self.log(f"[panel] 微信鉴权返回：bind={bind or '-'} "
+                 f"isnew={data.get('isnew', data.get('isNew', ''))!r} "
+                 f"rcode={'yes' if rcode else 'no'}")
         self.flows.update(state, rcode=rcode)
         if not rcode:
             msg = f"微信鉴权未返回 rcode：{str(data)[:160]}"
