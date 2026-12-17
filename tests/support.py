@@ -364,6 +364,7 @@ def make_config(tmp: Path, upstream: str, **overrides) -> Any:
         "account_base": "http://127.0.0.1:1",     # never contacted in these tests
         "accounts_file": str(Path(tmp) / "accounts.json"),
         "log_dir": str(Path(tmp) / "logs"),
+        "usage_file": str(Path(tmp) / "usage.jsonl"),
         "sessions_from_client": False,
         "quota_refresh_minutes": 999,
         "max_retries": 2,

@@ -79,6 +79,7 @@ DEFAULTS: Dict[str, Any] = {
     # 用量台账内存保留条数（30 天窗口要有数据；当前约 500 条/天，
     # 20000 条 ≈ 40 天，内存占用约 8MB）
     "usage_max_entries": 20000,
+    "usage_file": "state/usage.jsonl",  # 用量台账落盘路径；相对项目根目录
     # 面板账号页「可用积分」自动刷新的节流（秒）：前端每 10 秒轮询一次 state，
     # 每个账号最多每 N 秒真正打一次上游 quota()（轻量，1 次调用）。
     # 后台守护线程的重型全量刷新仍走 quota_refresh_minutes。
@@ -162,7 +163,7 @@ class Config(dict):
 
     #: 改这些键需要重启进程才生效（装配期字段）
     RESTART_KEYS = ("host", "port", "upstream", "account_base", "log_dir",
-                    "accounts_file")
+                    "accounts_file", "usage_file")
 
     def _file(self) -> Path:
         return Path(self.get("_config_path") or (PROJECT_ROOT / "config.json"))

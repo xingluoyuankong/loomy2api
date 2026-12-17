@@ -31,6 +31,8 @@
 
   "_pool": "accounts_file holds your accounts (gitignored). strategy: weighted | balance | round_robin | lru",
   "accounts_file": "accounts.json",
+  "_usage": "用量台账落盘路径。相对路径按项目根目录解析；Docker 下可设为 /data/usage.jsonl",
+  "usage_file": "state/usage.jsonl",
   "strategy": "weighted",
   "_identity": "per_account = each account gets its own devid + promotions device id, bound on first login; client = mirror the shipped client exactly (devid: web)",
   "identity_mode": "per_account",

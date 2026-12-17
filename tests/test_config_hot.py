@@ -108,12 +108,30 @@ class TestDefaults(unittest.TestCase):
                     "breaker_threshold", "breaker_cooldown_seconds",
                     "sticky_ttl_seconds", "sticky_max_entries",
                     "max_inflight_per_account", "security_headers",
-                    "auto_generate_config", "not_found_cooldown_seconds"):
+                    "auto_generate_config", "not_found_cooldown_seconds",
+                    "usage_file"):
             self.assertIn(key, DEFAULTS, f"缺少默认值 {key}")
+        self.assertIn("usage_file", Config.RESTART_KEYS)
 
     def test_default_strategy_is_weighted(self):
         from loomy2api.config import DEFAULTS
         self.assertEqual(DEFAULTS["strategy"], "weighted")
+
+
+class TestUsagePath(unittest.TestCase):
+    def test_gateway_uses_configured_usage_file(self):
+        from loomy2api.server import Gateway
+        from tests.support import make_config
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.jsonl"
+            cfg = make_config(Path(tmp), "http://127.0.0.1:1",
+                              usage_file=str(path))
+            Gateway(cfg).usage.record(account="a", model="m", status=200)
+            self.assertTrue(path.exists())
+            self.assertIn('"model": "m"', path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
