@@ -339,8 +339,7 @@ class Gateway:
         #: 请求级用量台账（面板「用量」页）
         self.usage = UsageLedger(
             int(cfg.get("usage_max_entries") or 500),
-            persist_path=Path(__file__).resolve().parent.parent / "state"
-            / "usage.jsonl")
+            persist_path=cfg.path("usage_file", "state/usage.jsonl"))
 
     # -- model catalogue -------------------------------------------------
 
