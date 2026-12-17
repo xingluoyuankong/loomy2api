@@ -35,6 +35,7 @@ import random
 import re
 import threading
 import time
+import datetime as _dt
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -716,7 +717,9 @@ class Panel:
                 "state": self.state()}
 
     def checkin(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """每日签到（上游 ``POST /points/first-login``，幂等：重复调用返回已处理）。"""
+        """每日签到（官方 workspace ``points/daily-check-in``）。"""
+        business_date = _dt.datetime.now(
+            _dt.timezone(_dt.timedelta(hours=8))).date().isoformat()
         results = []
         first = True
         for acc in self.pool.accounts:
@@ -725,22 +728,33 @@ class Panel:
             if not first:
                 self._jitter()
             first = False
-            ident = acc.identity or {}
             entry: Dict[str, Any] = {"name": acc.name}
             try:
-                payload = self.gw.pool.gateway.points_first_login(
-                    acc.session, proxy=acc.proxy or None,
-                    device_id=str(ident.get("campus_device_id") or ""))
-                data = payload.get("data") or {}
+                gw = self._gw()
+                response = gw.points_daily_checkin(
+                    acc.session, business_date, proxy=acc.proxy or None)
+                daily = ((response.get("data") or {}).get("dailyCheckIn") or {})
+                summary = gw.points_summary(acc.session, proxy=acc.proxy or None)
+                data = summary.get("data") or {}
+                status = daily.get("status")
+                permanent = data.get("permanent")
+                daily_balance = data.get("daily")
+                available = (permanent + daily_balance
+                             if isinstance(permanent, int)
+                             and isinstance(daily_balance, int) else None)
                 entry.update({
-                    "ok": payload.get("code") == "000000",
-                    "already": bool(data.get("alreadyProcessed")),
-                    "balance": data.get("currentBalance"),
-                    "permanent": data.get("permanentBalance"),
-                    "daily": data.get("dailyBalance"),
-                    "daily_quota": data.get("dailyQuota"),
-                    "cycle": data.get("dailyCycleDate"),
-                    "desc": payload.get("desc") or "",
+                    "ok": status == "claimed",
+                    "already": status == "claimed",
+                    "balance": available,
+                    "permanent": permanent,
+                    "daily": daily_balance,
+                    "daily_quota": data.get("dailyQuota") or daily.get("amount"),
+                    "cycle": daily.get("businessDate") or business_date,
+                    "status": status,
+                    "amount": daily.get("amount"),
+                    "business_date": daily.get("businessDate") or business_date,
+                    "resets_at": daily.get("resetsAt"),
+                    "desc": response.get("error") or "",
                 })
                 self.log(f"[panel] 签到 {acc.name}: "
                          f"{'今日已领' if entry['already'] else '已签到'} "
@@ -800,20 +814,36 @@ class Panel:
             first = False
             entry: Dict[str, Any] = {'account': acc.name}
             try:
-                payload_ = gw.points_first_login(
-                    acc.session, proxy=acc.proxy or None,
-                    device_id=str((acc.identity or {}).get('campus_device_id') or ''))
-                data = payload_.get('data') or {}
+                summary = gw.points_summary(acc.session, proxy=acc.proxy or None)
+                data = summary.get('data') or {}
+                daily = data.get('dailyCheckIn') or {}
+                permanent = data.get('permanent')
+                daily_balance = data.get('daily')
+                available = (permanent + daily_balance
+                             if isinstance(permanent, int)
+                             and isinstance(daily_balance, int) else None)
+                try:
+                    payload_ = gw.points_first_login(
+                        acc.session, proxy=acc.proxy or None,
+                        device_id=str((acc.identity or {}).get('campus_device_id') or ''))
+                    invite = payload_.get('data') or {}
+                except Exception as exc:                 # noqa: BLE001
+                    invite = {}
+                    self.log(f"[panel] 邀请码 {acc.name} 获取失败：{exc}")
                 entry['checkin'] = {
-                    'ok': payload_.get('code') == '000000',
-                    'already': bool(data.get('alreadyProcessed')),
-                    'balance': data.get('currentBalance'),
-                    'permanent': data.get('permanentBalance'),
-                    'daily': data.get('dailyBalance'),
-                    'daily_quota': data.get('dailyQuota'),
+                    'ok': daily.get('status') == 'claimed',
+                    'already': daily.get('status') == 'claimed',
+                    'status': daily.get('status'),
+                    'amount': daily.get('amount'),
+                    'business_date': daily.get('businessDate'),
+                    'resets_at': daily.get('resetsAt'),
+                    'balance': available,
+                    'permanent': permanent,
+                    'daily': daily_balance,
+                    'daily_quota': data.get('dailyQuota') or daily.get('amount'),
                     'daily_consumed': data.get('dailyConsumed'),
-                    'cycle': data.get('dailyCycleDate'),
-                    'invite_codes': data.get('invitationCodes') or [],
+                    'cycle': daily.get('businessDate'),
+                    'invite_codes': invite.get('invitationCodes') or [],
                 }
             except Exception as exc:
                 entry['checkin'] = {'ok': False, 'error': str(exc)[:200]}
