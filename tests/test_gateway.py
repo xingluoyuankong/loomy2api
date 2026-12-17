@@ -161,8 +161,8 @@ class GatewayTestCase(_Harness, unittest.TestCase):
             "messages": [{"role": "user", "content": "x"}]})
         # The configured default is the outward (official) id, and the
         # response reports it too — the upstream wire id must not leak out.
-        self.assertEqual(self.cfg["default_model"], "deepseek-v4.1-flash-1017")
-        self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1017")
+        self.assertEqual(self.cfg["default_model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1214")
 
     def test_response_model_is_outward_id_for_1017(self):
         # 2026-11-14 newapi model test: requesting the official id must get

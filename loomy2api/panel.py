@@ -493,8 +493,10 @@ class Panel:
             rows.append(row)
         return {"ok": True, "totals": totals, "accounts": rows}
 
-    def models_view(self) -> Dict[str, Any]:
+    def models_view(self, *, refresh: bool = False) -> Dict[str, Any]:
         """面板「模型与档位」页：按倍率分档的模型目录。"""
+        if refresh:
+            self.gw.refresh_models()
         catalogue = self.gw.catalogue()
         rows = []
         for item in catalogue:
@@ -526,8 +528,13 @@ class Panel:
             })
         rows.sort(key=lambda r: (r["multiplier"] if isinstance(r["multiplier"], (int, float))
                                  else 999))
-        return {"ok": True, "default_model": self.gw.cfg.get("default_model"),
-                "models": rows}
+        return {
+            "ok": True,
+            "default_model": self.gw.cfg.get("default_model"),
+            "models": rows,
+            "models_refreshed_at": self.gw.models_refreshed_at,
+            "models_refresh_error": self.gw.models_refresh_error,
+        }
 
     # --------------------------------------------------------- 代理出口
 

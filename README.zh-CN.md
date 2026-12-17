@@ -177,7 +177,7 @@ python -m loomy2api serve                 # http://127.0.0.1:17890
 ```bash
 curl http://127.0.0.1:17890/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model": "deepseek-v4.1-flash-1017",
+  -d '{"model": "deepseek-v4.1-flash-1214",
        "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
@@ -186,7 +186,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:17890/v1", api_key="随便填")
 print(client.chat.completions.create(
-    model="deepseek-v4.1-flash-1017",            # 见 GET /v1/models
+    model="deepseek-v4.1-flash-1214",            # 见 GET /v1/models
     messages=[{"role": "user", "content": "你好"}],
 ).choices[0].message.content)
 ```
@@ -244,7 +244,7 @@ export ANTHROPIC_API_KEY=随便填
 | **用量** | 请求级台账：总量卡（请求/成功/失败/token 入出/已扣积分/平均耗时与 TTFB）+ 按模型 + 按账号 + 最近 120 条流水（可清空） |
 | **积分构成** | 逐账号 长期余额 / 每日额度 / 可用合计 / 本次已扣 + 上游最近流水 |
 | **任务中心** | 后台作业状态（登录态守护 / 额度刷新 / 粘性表清理：周期、上次运行、下次、运行次数与失败数、结果）+ 手动「立即执行」+ 账号池参数速查 |
-| **模型与档位** | 模型目录按倍率排序（x0.1 最省 → x12 最贵），标出上下文长度、能力（推理/工具/视觉/音频）、默认模型 |
+| **模型与档位** | 模型目录按倍率排序，标出上下文长度、能力、思考档位与默认模型；支持手动刷新，后台默认每小时刷新一次 |
 | **代理出口** | 全局代理 + 逐账号代理（可填 `http://` / `socks5://`），显示生效出口与来源；全局代理改完即热生效 |
 | **配置** | 在线编辑 `config.json`，深合并 + 原子写 + 热生效，装配期字段会提示需重启 |
 | **运行日志** | `logs/gateway.log` 尾巴，可自动刷新 |
@@ -353,30 +353,29 @@ Key 存在浏览器 localStorage 里。
 （传 `gpt-4o-mini` 会返回 HTTP 200，但回包 `model` 是 `spark-x2.6`；2026-11-14 实测，
 旧默认 `deepseek-v4-flash-0731` 已下线，点它同样回落到 `spark-x2.6`），
 所以写错名字不会报错，要看回包里的 `model` 字段确认实际用了哪个。
-典型清单（倍率就是扣分系数，`spark-x2.6` 限时免费 x0.0 最省；2026-11-14 上游实测）：
+2026-12-17 上游实时清单示例：
 
 | id | 倍率 | 说明 |
 |---|---|---|
 | `spark-x2.6` | x0.0 | Spark X2.6 正式版，限时免费，文本 + 推理 |
 | `GLM-5.3-Flash` | x0.8 | 视觉 / 视频 / 工具 |
 | `qwen3.8-flash` | x0.8 | 视觉 / 视频 / 工具 |
-| `deepseek-v4.1-flash-1017` | x2.0 | DeepSeek V4.1 Flash 1017，1M 上下文，支持工具 |
-| `deepseek-v4.1-flash` | x2.0 | DeepSeek V4.1 Flash，1M 上下文，支持工具 |
-| `mimo-v2.5` | x3.3 | 音频 / 图像 / 视频 |
-| `Hy-Image-3.5-preview`、`doubao-seedream-5-lite`、`qwen-image-3.0-pro` | — | 生图 |
+| `deepseek-v4.1-flash-1214` | — | DeepSeek V4.1 Flash 1214，1M 上下文，支持工具 |
+| `Hy4-Flash` | — | 视觉 / 工具 |
+| `Hy-Image-3.5-preview`、`doubao-seedream-5-lite`、`doubao-seedream-5.5` | — | 生图 |
 | `auto` | — | 自动 · 均衡（上游自动选模型） |
 
-注意 1017 的 id 有两套写法：DeepSeek 官方的 id 是 `deepseek-v4.1-flash-1017`
-（2026-10-17 发布的 V4.1 Flash 快照，552B；V4 那条线的快照是 0731，284B），
-Loomy 上游 API 里把它简写成 `deepseek-v4-flash-1017`（名字仍写 V4.1）。网关对外
-（`/v1/models`、面板）用官方 id `deepseek-v4.1-flash-1017`，收到请求时再翻回上游
-简写 id；直接写简写 id 也能调通。另见 `loomy2api/constants.py` 与
+倍率由客户端或实测流水给出，上游 `/models` 不保证返回。旧客户端的 1017 别名仍会
+兼容翻译，但已不在当前上游目录中。另见 `loomy2api/constants.py` 与
 `Gateway.resolve_model` 里的别名注释。
 
 ## 配置
 
 `config.json` 所有键都可省略（默认值见 `loomy2api/config.py`，带注释的样例见
 `config.example.json`）。环境变量优先级更高：
+
+`models_refresh_hours` 控制后台模型目录刷新周期，默认 `1` 小时，最少 `1` 小时。
+模型页的「刷新模型」按钮会立即请求上游 `/models`。
 
 | 环境变量 | 作用 |
 |---|---|
@@ -548,9 +547,8 @@ docker compose logs -f
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:17890`、`ANTHROPIC_API_KEY=<随便>` |
 | curl | 见上面「快速开始」 |
 
-模型名用 `/v1/models` 里列出的官方 id（比如 `deepseek-v4.1-flash-1017`、`spark-x2.6`、
-`deepseek-v4.1-flash`）。除上面写明的两处显示翻译外（`DeepSeek-V4.1-Flash` 对外显示为小写
-`deepseek-v4.1-flash`、1017 对外显示官方 id），名字原样转发
+模型名用 `/v1/models` 里列出的官方 id（比如 `deepseek-v4.1-flash-1214`、`spark-x2.6`）。
+除兼容别名翻译外，名字原样转发
 （只剥掉 `provider/` 前缀）；注意上游自己对不认识的模型名会
 静默回落到默认模型，所以怀疑没生效时看回包的 `model` 字段。
 回包的 `model` 字段按对外 id 显示：上游按请求服务时，回包写你请求的官方 id

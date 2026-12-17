@@ -335,7 +335,10 @@ class Gateway:
         self.models_client = ModelGateway(cfg)
         self.panel = Panel(self)
         self.models: list = []
+        self.models_refreshed_at = 0.0
+        self.models_refresh_error = ""
         self._models_lock = threading.Lock()
+        self._models_refresh_lock = threading.Lock()
         #: 请求级用量台账（面板「用量」页）
         self.usage = UsageLedger(
             int(cfg.get("usage_max_entries") or 500),
@@ -345,41 +348,48 @@ class Gateway:
     # -- model catalogue -------------------------------------------------
 
     def refresh_models(self) -> list:
-        acc = None
-        try:
-            acc = self.pool.acquire()
-            payload = self.models_client.models(acc.session)
-            data = payload.get("data") or []
-            for m in data:
-                if isinstance(m, dict) and (m.get("multiplier") in (None, "", 0)):
-                    # 取名字里**最后**一个 x 倍率：型号本身就带数字
-                    # （"Spark-X2.6 正式版(限时免费)(x0.0)" 取第一个会读成 2.6，
-                    # 实际倍率是末尾的 x0.0）。2026-11-14 实锤。
-                    mms = re.findall(r"(?:x|×)([0-9]+(?:\.[0-9]+)?)",
-                                     str(m.get("name") or ""), re.I)
-                    if mms:
-                        m["multiplier"] = float(mms[-1])
-                # 字段级修正与 catalogue() 共用同一张表：2026-12-03 起上游
-                # 名字是干净的 "Spark X2.6"，正则会读出 2.6，这里直接钉死 0.0
-                #（限时免费），避免 self.models 与对外目录口径不一致。
-                for _k, _v in C.MODEL_FIELD_OVERRIDES.get(
-                        m.get("id") or "", {}).items():
-                    m[_k] = _v
-            with self._models_lock:
-                self.models = data
-            self.log(f"上游模型列表已刷新：{len(data)} 个")
-        except Exception as exc:                        # noqa: BLE001
-            with self._models_lock:
-                have = bool(self.models)
-            if not have:
-                self.models = [dict(m, object="model", owned_by="loomy")
-                               for m in C.FALLBACK_MODELS]
-                self.log(f"[warn] 拉取模型列表失败，使用内置清单：{exc}")
-        finally:
-            if acc is not None:
-                # 之前漏了 release，在途计数一直占着（默认不限所以没爆，
-                # 但开了 max_inflight_per_account 就会慢慢占满）
-                self.pool.release(acc)
+        with self._models_refresh_lock:
+            acc = None
+            try:
+                acc = self.pool.acquire()
+                payload = self.models_client.models(acc.session)
+                data = payload.get("data") or []
+                for m in data:
+                    if isinstance(m, dict) and (m.get("multiplier") in (None, "", 0)):
+                        # 取名字里**最后**一个 x 倍率：型号本身就带数字
+                        # （"Spark-X2.6 正式版(限时免费)(x0.0)" 取第一个会读成 2.6，
+                        # 实际倍率是末尾的 x0.0）。2026-11-14 实锤。
+                        mms = re.findall(r"(?:x|×)([0-9]+(?:\.[0-9]+)?)",
+                                         str(m.get("name") or ""), re.I)
+                        if mms:
+                            m["multiplier"] = float(mms[-1])
+                    # 字段级修正与 catalogue() 共用同一张表：2026-12-03 起上游
+                    # 名字是干净的 "Spark X2.6"，正则会读出 2.6，这里直接钉死 0.0
+                    #（限时免费），避免 self.models 与对外目录口径不一致。
+                    for _k, _v in C.MODEL_FIELD_OVERRIDES.get(
+                            m.get("id") or "", {}).items():
+                        m[_k] = _v
+                with self._models_lock:
+                    self.models = data
+                    self.models_refreshed_at = time.time()
+                    self.models_refresh_error = ""
+                self.log(f"上游模型列表已刷新：{len(data)} 个")
+            except Exception as exc:                    # noqa: BLE001
+                with self._models_lock:
+                    have = bool(self.models)
+                    self.models_refresh_error = str(exc)
+                if not have:
+                    self.models = [dict(m, object="model", owned_by="loomy")
+                                   for m in C.FALLBACK_MODELS]
+                    self.log(f"[warn] 拉取模型列表失败，使用内置清单：{exc}")
+                else:
+                    self.log(f"[warn] 拉取模型列表失败，保留现有 "
+                             f"{len(self.models)} 个模型：{exc}")
+            finally:
+                if acc is not None:
+                    # 之前漏了 release，在途计数一直占着（默认不限所以没爆，
+                    # 但开了 max_inflight_per_account 就会慢慢占满）
+                    self.pool.release(acc)
         return self.models
 
     def start_models_refresher(self) -> None:
@@ -387,13 +397,13 @@ class Gateway:
 
         之前只在启动时拉一次，7 天不更新用户都发现不了
         （2026-10-13 实锤：10-06 到 10-13 零刷新）。
-        默认 24 小时，可配 ``models_refresh_hours``（最少 1 小时）。
+        默认 1 小时，可配 ``models_refresh_hours``（最少 1 小时）。
         """
         if getattr(self, "_models_thread", None) \
                 and self._models_thread.is_alive():
             return
         interval = max(3600, int(float(self.cfg.get("models_refresh_hours")
-                                      or 24) * 3600))
+                                      or 1) * 3600))
         stop = threading.Event()
         self._models_stop = stop
 
@@ -492,6 +502,7 @@ class Gateway:
                 if isinstance(v, int) and v > 0:
                     return v
         known = {
+            "deepseek-v4.1-flash-1214": 393216,
             "deepseek-v4.1-flash-1017": 384000,
             "deepseek-v4-flash-1017": 384000,
             "DeepSeek-V4.1-Flash": 384000,
@@ -509,7 +520,7 @@ class Gateway:
                 v = entry.get('context_length')
                 if isinstance(v, int) and v > 0:
                     return v
-        known = {'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'Hy4-Flash': 1000000, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000}
+        known = {'deepseek-v4.1-flash-1214': 1000000, 'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'Hy4-Flash': 1000000, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000}
         return known.get(model, 1048576)
 
     def outward_model_id(self, requested: str) -> str:
@@ -1120,7 +1131,8 @@ class Handler(BaseHTTPRequestHandler):
                            or ["0"])[0] in ("1", "true")
                 return self._json(200, self.gateway.panel.points(refresh=refresh))
             if path == "/api/panel/models":
-                return self._json(200, self.gateway.panel.models_view())
+                refresh = "refresh=1" in (self.path or "")
+                return self._json(200, self.gateway.panel.models_view(refresh=refresh))
             if path == "/api/panel/tasks":
                 return self._json(200, self.gateway.panel.platform_tasks())
             if path == "/api/panel/jobs":

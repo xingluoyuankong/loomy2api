@@ -176,6 +176,36 @@ class TestNewPanelViews(PanelHarness, unittest.TestCase):
         self.assertTrue(payload["models"])
         self.assertIn("multiplier", payload["models"][0])
         self.assertIn("default_model", payload)
+        self.assertGreater(payload["models_refreshed_at"], 0)
+
+    def test_models_refresh_flag_forces_upstream_call(self):
+        before = len([c for c in self.upstream.calls
+                      if c["path"].endswith("/models")])
+        self.get_json("/api/panel/models")
+        self.assertEqual(
+            len([c for c in self.upstream.calls
+                 if c["path"].endswith("/models")]), before)
+        self.upstream.models_payload = {
+            "object": "list",
+            "data": [{"id": "deepseek-v4.1-flash-1214",
+                      "object": "model",
+                      "name": "DeepSeek V4.1 Flash 1214"}],
+        }
+        status, payload = self.get_json("/api/panel/models?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertIn("deepseek-v4.1-flash-1214",
+                      [m["id"] for m in payload["models"]])
+        self.assertEqual(
+            len([c for c in self.upstream.calls
+                 if c["path"].endswith("/models")]), before + 1)
+        self.assertFalse(payload["models_refresh_error"])
+
+    def test_models_refresh_failure_keeps_existing_catalogue(self):
+        self.upstream.valid_sessions = []
+        status, payload = self.get_json("/api/panel/models?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["models"])
+        self.assertTrue(payload["models_refresh_error"])
 
     def test_jobs_view(self):
         _status, payload = self.get_json("/api/panel/jobs")

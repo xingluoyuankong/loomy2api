@@ -64,6 +64,7 @@ class TestConfigHotReload(unittest.TestCase):
         restart = self.cfg.patch({"port": 18000})
         self.assertIn("port", restart)
         self.assertEqual(self.cfg["port"], 18000)
+        self.assertIn("models_refresh_hours", Config.RESTART_KEYS)
 
     def test_patch_preserves_unknown_keys(self):
         self.cfg.patch({"pick_top_n": 3})
@@ -108,8 +109,10 @@ class TestDefaults(unittest.TestCase):
                     "breaker_threshold", "breaker_cooldown_seconds",
                     "sticky_ttl_seconds", "sticky_max_entries",
                     "max_inflight_per_account", "security_headers",
-                    "auto_generate_config", "not_found_cooldown_seconds"):
+                    "auto_generate_config", "not_found_cooldown_seconds",
+                    "models_refresh_hours"):
             self.assertIn(key, DEFAULTS, f"缺少默认值 {key}")
+        self.assertEqual(DEFAULTS["models_refresh_hours"], 1)
 
     def test_default_strategy_is_weighted(self):
         from loomy2api.config import DEFAULTS
