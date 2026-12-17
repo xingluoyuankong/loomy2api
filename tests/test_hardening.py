@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import urllib.error
 import urllib.request
 import unittest
@@ -34,6 +36,19 @@ class TestHealthAndHeaders(PanelHarness, unittest.TestCase):
         self.gateway.cfg["security_headers"] = False
         _status, response = self.get("/panel")
         self.assertIsNone(response.headers.get("Content-Security-Policy"))
+
+    def test_favicon_is_not_treated_as_auth_failure(self):
+        self.gateway.cfg["api_keys"] = ["sk-test"]
+        status, _response = self.get("/favicon.ico")
+        self.assertEqual(status, 204)
+        log = self.gateway.log.path.read_text(encoding="utf-8")
+        self.assertNotIn("/favicon.ico", log)
+
+    def test_new_log_file_is_owner_only(self):
+        path = self.dir / "logs" / "mode-test.log"
+        from loomy2api.server import Logger
+        Logger(self.dir / "logs", name="mode-test.log", console=False)("x")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
 class TestPanelConfigApi(PanelHarness, unittest.TestCase):

@@ -296,8 +296,14 @@ class Logger:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
                 self._rotate_if_needed()
+                created = not self.path.exists()
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
+                if created:
+                    try:
+                        self.path.chmod(0o600)
+                    except OSError:
+                        pass
         except Exception:                               # noqa: BLE001
             pass
 
@@ -1078,6 +1084,11 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         if path in ("/v1/health", "/health", "/healthz", "/v1/healthz"):
             return self._health()
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/panel/app.js":
             return self._panel_js()
         if path == "/panel/login-link":
@@ -1138,8 +1149,6 @@ class Handler(BaseHTTPRequestHandler):
                                         "config": self.gateway.cfg.public_view(),
                                         "restart_keys": list(
                                             self.gateway.cfg.RESTART_KEYS)})
-            if path == "/favicon.ico":
-                return self._error(404, "no favicon")
             return self._error(404, f"未知路径 / unknown path: {self.path}")
         except PoolError as exc:
             return self._error(503, str(exc), "account_pool_error")
