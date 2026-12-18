@@ -492,6 +492,7 @@ class Gateway:
                 if isinstance(v, int) and v > 0:
                     return v
         known = {
+            "deepseek-v4.1-flash-1214": 393216,
             "deepseek-v4.1-flash-1017": 384000,
             "deepseek-v4-flash-1017": 384000,
             "DeepSeek-V4.1-Flash": 384000,
@@ -509,7 +510,7 @@ class Gateway:
                 v = entry.get('context_length')
                 if isinstance(v, int) and v > 0:
                     return v
-        known = {'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'Hy4-Flash': 1000000, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000}
+        known = {'deepseek-v4.1-flash-1214': 1000000, 'deepseek-v4.1-flash-1017': 1048576, 'deepseek-v4-flash-1017': 1048576, 'DeepSeek-V4.1-Flash': 1048576, 'deepseek-v4.1-flash': 1048576, 'Hy4-Flash': 1000000, 'spark-x2.6': 1048576, 'GLM-5.3-Flash': 1048576, 'qwen3.8-flash': 1000000}
         return known.get(model, 1048576)
 
     def outward_model_id(self, requested: str) -> str:
@@ -554,17 +555,14 @@ class Gateway:
         request for it now also lands on ``spark-x2.6``), so a typo degrades
         instead of erroring — always check the ``model`` field of the response.
 
-        Aliases (downstream official id → upstream API id):
-        - ``deepseek-v4.1-flash`` → ``DeepSeek-V4.1-Flash`` (outward catalogue
-          shows the lowercase id; sending it upstream would silently fall back).
-        - ``deepseek-v4-flash-1017`` → ``deepseek-v4.1-flash-1017`` (reverse
-          alias, 2026-12-03): the upstream API renamed the wire id — the
-          abbreviated ``deepseek-v4-flash-1017`` is dead upstream (measured
-          2026-12-03: it silently serves ``spark-x2.6``) and the official
-          DeepSeek id ``deepseek-v4.1-flash-1017`` is now the upstream id
-          verbatim, so the official id passes through unchanged. Old clients
-          still sending the abbreviated id are translated up to the official
-          id instead of falling back.
+        Aliases (downstream old id → upstream API id):
+        - ``deepseek-v4.1-flash`` / ``DeepSeek-V4.1-Flash`` /
+          ``deepseek-v4.1-flash-1017`` / ``deepseek-v4-flash-1017`` →
+          ``deepseek-v4.1-flash-1214`` (2026-12-19): upstream delisted
+          the first three (measured: all silently serve ``spark-x2.6``;
+          the abbreviated 1017 died earlier, 2026-12-03) and replaced
+          them with the 1214 snapshot. Old clients keep sending the old
+          ids and get the successor instead of the silent fallback.
 
         The response side is display_model's job: it reports the outward id
         when upstream served the resolved id, and the served id when upstream
@@ -575,15 +573,15 @@ class Gateway:
         # must receive the upstream id — returning it untranslated would
         # silently serve the upstream default (spark-x2.6).
         name = self.outward_model_id(requested)
-        if name == "deepseek-v4.1-flash":
-            name = "DeepSeek-V4.1-Flash"
-        # 2026-12-03: upstream renamed the 1017 wire id. The abbreviated
-        # deepseek-v4-flash-1017 is dead (falls back to spark-x2.6); the
-        # official id deepseek-v4.1-flash-1017 is now the upstream id, so
-        # it passes through unchanged. Old clients still sending the
-        # abbreviated id are translated up to the official id.
-        if name == "deepseek-v4-flash-1017":
-            name = "deepseek-v4.1-flash-1017"
+        # 2026-12-19: upstream delisted DeepSeek-V4.1-Flash and
+        # deepseek-v4.1-flash-1017 (both measured silently serving
+        # spark-x2.6); the successor is deepseek-v4.1-flash-1214.
+        # Translate every old DeepSeek id to it so downstream configs
+        # (newapi channel models, client presets) keep working and the
+        # response still reports the outward id via display_model.
+        if name in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash",
+                    "deepseek-v4.1-flash-1017", "deepseek-v4-flash-1017"):
+            name = "deepseek-v4.1-flash-1214"
         return name
 
     # -- background ------------------------------------------------------

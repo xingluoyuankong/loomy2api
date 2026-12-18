@@ -94,22 +94,19 @@ REQUEST_PURPOSES = (
 
 #: Fallback catalogue, used when the upstream /models call fails.
 #: ``multiplier`` is the points-per-request cost factor reported by the client.
-#: 2026-12-03 上游实测快照（13 个，见 snapshots/models-20261203.json）：
-#: 10-14 的 10 个里下线 qwen-image-3.0-pro、mimo-v2.5，新增 Hy4-Flash、
-#: doubao-seedream-5.5、seedance-2-0-fast、seedance-2-0、seedance-2-5。
-#: 注意 1017 的 id：2026-12-03 起上游 API 返回的就是官方 id
-#: ``deepseek-v4.1-flash-1017``（简写 ``deepseek-v4-flash-1017`` 已死，
-#: 调它静默回落 spark-x2.6；resolve 把简写翻回官方 id，见 server.py）。
+#: 2026-12-03 上游实测快照（13 个，见 snapshots/models-20261203.json）；
+#: 2026-12-19 上游再下线 DeepSeek-V4.1-Flash 与
+#: ``deepseek-v4.1-flash-1017``（调它静默回落 spark-x2.6，实测），
+#: 新增 ``deepseek-v4.1-flash-1214``（ctx 1000000、max_out 393216），
+#: 现 12 个。旧 id 由 resolve_model 翻译到 1214，见 server.py。
 #: 倍率注意：live /models 的 name 字段**没有** "(xN.N)" 后缀（2026-12-03
 #: 实测），倍率不在 API 里；下面老模型的倍率是 11-14 客户端列表显示值，
 #: 5 个新模型倍率未知（None），须按 points_consumed 实测补。
 FALLBACK_MODELS = (
     {"id": "spark-x2.6", "name": "Spark X2.6", "multiplier": 0.0,
      "context_length": 1048576, "modalities": ["text"]},
-    {"id": "DeepSeek-V4.1-Flash", "name": "DeepSeek V4.1 Flash", "multiplier": 2.0,
-     "context_length": 1048576, "modalities": ["text", "image"]},
-    {"id": "deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash 1017",
-     "multiplier": 2.0, "context_length": 1048576, "modalities": ["text", "image"]},
+    {"id": "deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash 1214",
+     "multiplier": None, "context_length": 1000000, "modalities": ["text", "image"]},
     {"id": "Hy4-Flash", "name": "Hy4 Flash", "multiplier": None,
      "context_length": 1000000, "modalities": ["text", "image"]},
     {"id": "GLM-5.3-Flash", "name": "GLM 5.3 Flash", "multiplier": 0.8,
@@ -140,13 +137,12 @@ FALLBACK_MODELS = (
 #:   "Spark-X2.6"，首匹配倍率解析会读成 2.6；2026-12-03 起上游名字已是
 #:   干净的 "Spark X2.6"（无倍率后缀），解析不到倍率，仍在这里把倍率
 #:   钉死 0.0（限时免费），双保险。
-#: （1017 不在这里：上游的 id 与名字都已改对，简写翻译在 catalogue() 里
-#: 做兜底，和 DeepSeek-V4.1-Flash 的小写翻译同一处。）
+#: （1214 不在这里：上游 id 与名字都干净，旧 id 翻译在 resolve_model。）
 MODEL_FIELD_OVERRIDES = {
     "spark-x2.6": {"multiplier": 0.0},
 }
 
-DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
+DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
 
 #: Minimum AES-GCM tag / iv / salt sizes from the client's crypto module.
 SALT_LEN, IV_LEN, TAG_LEN, KEY_LEN = 16, 12, 16, 32
