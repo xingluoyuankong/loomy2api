@@ -555,14 +555,13 @@ class Gateway:
         request for it now also lands on ``spark-x2.6``), so a typo degrades
         instead of erroring — always check the ``model`` field of the response.
 
-        Aliases (downstream old id → upstream API id):
-        - ``deepseek-v4.1-flash`` / ``DeepSeek-V4.1-Flash`` /
-          ``deepseek-v4.1-flash-1017`` / ``deepseek-v4-flash-1017`` →
-          ``deepseek-v4.1-flash-1214`` (2026-12-19): upstream delisted
-          the first three (measured: all silently serve ``spark-x2.6``;
-          the abbreviated 1017 died earlier, 2026-12-03) and replaced
-          them with the 1214 snapshot. Old clients keep sending the old
-          ids and get the successor instead of the silent fallback.
+        No DeepSeek alias translation: upstream delisted
+        ``DeepSeek-V4.1-Flash`` and ``deepseek-v4.1-flash-1017``
+        (2026-12-19, measured silently serving ``spark-x2.6``) and
+        replaced them with ``deepseek-v4.1-flash-1214``; downstream
+        configs name 1214 directly. Old ids go upstream verbatim and
+        display_model reports the real served id, so a dead id stays
+        visible instead of being papered over.
 
         The response side is display_model's job: it reports the outward id
         when upstream served the resolved id, and the served id when upstream
@@ -572,17 +571,7 @@ class Gateway:
         # configured default is the outward (official) id, but upstream
         # must receive the upstream id — returning it untranslated would
         # silently serve the upstream default (spark-x2.6).
-        name = self.outward_model_id(requested)
-        # 2026-12-19: upstream delisted DeepSeek-V4.1-Flash and
-        # deepseek-v4.1-flash-1017 (both measured silently serving
-        # spark-x2.6); the successor is deepseek-v4.1-flash-1214.
-        # Translate every old DeepSeek id to it so downstream configs
-        # (newapi channel models, client presets) keep working and the
-        # response still reports the outward id via display_model.
-        if name in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash",
-                    "deepseek-v4.1-flash-1017", "deepseek-v4-flash-1017"):
-            name = "deepseek-v4.1-flash-1214"
-        return name
+        return self.outward_model_id(requested)
 
     # -- background ------------------------------------------------------
 

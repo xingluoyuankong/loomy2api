@@ -165,34 +165,24 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1214")
 
     def test_response_model_is_outward_id_for_1017(self):
-        # 2026-12-19: upstream delisted 1017 (silently serves spark-x2.6);
-        # gateway translates it to the 1214 successor upstream while the
-        # response still reports the requested outward id, so downstream
-        # consistency checks (newapi model test) pass.
+        # Model ids go upstream verbatim, no alias translation
+        # (2026-12-19: 1017 delisted upstream, downstream names the
+        # 1214 successor directly; a dead id must stay visible).
         _s, body, _ = self.post("/v1/chat/completions", {
             "model": "deepseek-v4.1-flash-1017",
             "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1017")
         last_call = self.upstream.calls[-1]
-        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1214")
-
-    def test_old_deepseek_ids_translate_to_1214(self):
-        for asked in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"):
-            _s, body, _ = self.post("/v1/chat/completions", {
-                "model": asked,
-                "messages": [{"role": "user", "content": "x"}]})
-            self.assertEqual(json.loads(body)["model"], asked)
-            self.assertEqual(self.upstream.calls[-1]["body"]["model"],
-                             "deepseek-v4.1-flash-1214")
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1017")
 
     def test_response_model_keeps_abbreviated_id_when_asked(self):
         _s, body, _ = self.post("/v1/chat/completions", {
             "model": "deepseek-v4-flash-1017",
             "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(json.loads(body)["model"], "deepseek-v4-flash-1017")
-        # ...while upstream received the translated successor id.
+        # ...and upstream received it verbatim too.
         last_call = self.upstream.calls[-1]
-        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4-flash-1017")
 
     def test_response_model_reports_real_fallback(self):
         # Upstream silently serving another model must stay visible —
@@ -212,7 +202,7 @@ class GatewayTestCase(_Harness, unittest.TestCase):
             "messages": [{"role": "user", "content": "hi"}]})
         text = body.decode("utf-8")
         self.assertIn('"model": "deepseek-v4.1-flash-1017"', text)
-        self.assertNotIn("deepseek-v4.1-flash-1214", text)
+        self.assertNotIn("deepseek-v4-flash-1017", text)
         self.assertIn('"content": "hello"', text)   # content untouched
         self.assertTrue(text.rstrip().endswith("data: [DONE]"))
 
